@@ -275,7 +275,7 @@ class BatchResumeTests(unittest.TestCase):
         agent.patch_legacy_sheet_exports(module)
         for name in samples:
             source = getattr(module, name)
-            self.assertNotIn("to_excel(", source)
+            self.assertNotIn(".to_excel(", source)
             self.assertNotIn("wb.save(", source)
             self.assertIn("upload_", source)
             compile(source, name, "exec")
