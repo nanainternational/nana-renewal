@@ -244,6 +244,120 @@ class BatchResumeTests(unittest.TestCase):
         engine.stop.assert_not_called()
         self.assertIsNone(runner.ably_auto_stop_reason)
 
+
+    def test_embedded_exporters_are_sheet_only(self):
+        """Cover all four legacy embedded script patch points without GUI imports."""
+        samples = {
+            "ABLY_SOURCE": """    def export_excel(self, auto=False):
+        df.to_excel("Desktop.xlsx", index=False)
+    def on_close(self):
+        pass
+""",
+            "KR4910_SOURCE": """    def export_excel(self, auto=False):
+        excel_df.to_excel("Desktop.xlsx", index=False)
+    def on_close(self):
+        pass
+""",
+            "ZIGZAG_SOURCE": """    def save_to_excel(self):
+        wb.save("Desktop.xlsx")
+
+# ===== run =====
+""",
+            "DOMEGGOOK_SOURCE": """    def save_to_excel(self, keyword=None):
+        df.to_excel("Desktop.xlsx", index=False)
+""",
+        }
+        module = SimpleNamespace(**samples)
+        agent.patch_legacy_sheet_exports(module)
+        for name in samples:
+            source = getattr(module, name)
+            self.assertNotIn("to_excel(", source)
+            self.assertNotIn("wb.save(", source)
+            self.assertIn("upload_", source)
+            compile(source, name, "exec")
+
+    def test_failed_snapshot_moves_off_desktop_and_success_cleans_up(self):
+        import pandas as pd
+        original = agent.CONFIG_PATH
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                agent.CONFIG_PATH = Path(folder) / "NanaCollector" / "agent.json"
+                rows = pd.DataFrame([{"상호": "테스트", "전화번호": "01012345678"}])
+                pending = agent.stage_sheet_backup("ably", rows)
+                self.assertIn("pending_uploads", str(pending))
+                self.assertTrue(pending.exists())
+                agent.clear_pending_upload(pending)
+                self.assertFalse(pending.exists())
+                pending = agent.stage_sheet_backup("4910", rows)
+                failed = agent.preserve_failed_upload(pending)
+                self.assertEqual(failed.parent.name, "failed_uploads")
+                self.assertTrue(failed.is_file())
+                record = agent.json.loads(failed.read_text(encoding="utf-8"))
+                self.assertEqual(record["rows"][0]["전화번호"], "01012345678")
+            finally:
+                agent.CONFIG_PATH = original
+
+    def test_all_platforms_upload_directly_without_desktop_file(self):
+        import pandas as pd
+        original = agent.CONFIG_PATH
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                agent.CONFIG_PATH = Path(folder) / "NanaCollector" / "agent.json"
+                engines = {}
+                namespaces = {}
+                for platform in ("ably", "4910", "zigzag", "domeggook"):
+                    engine = SimpleNamespace(_shutdown_browsers=Mock(),
+                                             queue=SimpleNamespace(unfinished_tasks=0),
+                                             stop_evt=SimpleNamespace(is_set=lambda: False))
+                    engines[platform] = engine
+                    namespaces[platform] = {
+                        "print": Mock(),
+                        "upload_dataframe_to_gsheet" if platform == "ably" else
+                        "upload_dataframe_to_gsheet_4910" if platform == "4910" else
+                        "upload_to_gsheet": Mock(return_value=(1, 0, 0) if platform == "4910"
+                                                   else (1, 0) if platform == "domeggook" else 1),
+                    }
+                app = SimpleNamespace(namespaces=namespaces, collectors=engines)
+                for platform, namespace in namespaces.items():
+                    tracked = SimpleNamespace(namespaces={platform: namespace}, collectors=engines)
+                    state = agent.UploadState(Mock())
+                    agent.install_upload_tracking(tracked, state)
+                    if platform == "ably":
+                        with patch.object(agent, "append_unique_ably", return_value=(1, 0)):
+                            namespace["upload_dataframe_to_gsheet"](pd.DataFrame([{"상호": "A"}]))
+                    elif platform == "4910":
+                        namespace["upload_dataframe_to_gsheet_4910"](pd.DataFrame([{"상호": "A"}]))
+                    elif platform == "zigzag":
+                        namespace["upload_to_gsheet"]([{"업체명": "A"}], Mock())
+                    else:
+                        namespace["upload_to_gsheet"](pd.DataFrame([{"공급사명": "A"}]), "batch-marker")
+                    self.assertEqual(state.uploads, 1, platform)
+                self.assertEqual(list((agent.CONFIG_PATH.parent / "pending_uploads").glob("*.json")), [])
+                self.assertFalse((agent.CONFIG_PATH.parent / "failed_uploads").exists())
+            finally:
+                agent.CONFIG_PATH = original
+
+    def test_zigzag_silent_sheet_failure_retains_backup(self):
+        original = agent.CONFIG_PATH
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                agent.CONFIG_PATH = Path(folder) / "NanaCollector" / "agent.json"
+                namespace = {"print": Mock()}
+                def caught_failure(data, log):
+                    log("[GSHEET] ⚠️ 업로드 실패: 오류")
+                    return 0
+                namespace["upload_to_gsheet"] = caught_failure
+                app = SimpleNamespace(namespaces={"zigzag": namespace},
+                                      collectors={"zigzag": SimpleNamespace()})
+                state = agent.UploadState(Mock())
+                agent.install_upload_tracking(app, state)
+                with self.assertRaises(RuntimeError):
+                    namespace["upload_to_gsheet"]([{"업체명": "A"}], Mock())
+                self.assertEqual(state.uploads, 0)
+                self.assertEqual(len(list((agent.CONFIG_PATH.parent / "failed_uploads").glob("*.json"))), 1)
+            finally:
+                agent.CONFIG_PATH = original
+
     def test_memory_stop_issues_graceful_engine_stop(self):
         runner, engine = self.make_runner()
         runner.started_at = 1
