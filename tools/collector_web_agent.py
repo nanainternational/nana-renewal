@@ -442,6 +442,17 @@ def preserve_failed_upload(path):
     return backup
 
 
+def recover_abandoned_uploads():
+    """Previous process crashes leave pending JSON; retain it as failed, never discard."""
+    directory = CONFIG_PATH.parent / "pending_uploads"
+    if directory.is_dir():
+        for pending in directory.glob("*.json"):
+            try:
+                preserve_failed_upload(pending)
+            except OSError as exc:
+                print("[이전 업로드 복구 보존 실패]", str(pending), str(exc)[:160], flush=True)
+
+
 def clear_pending_upload(path):
     if path:
         try:
@@ -663,8 +674,10 @@ def install_upload_tracking(app, state):
                         stopped = bool(getattr(getattr(collector, "stop_evt", None), "is_set", lambda: False)())
                         if pending and not stopped:
                             raise RuntimeError(f"파싱 대기열 {pending}건 미완료 · 시트 저장 및 파싱 브라우저 종료 차단")
+                    pending = stage_sheet_backup(_platform, data, args[0] if _platform == "domeggook" and args else None)
                     collector._shutdown_browsers()
-                pending = stage_sheet_backup(_platform, data, args[0] if _platform == "domeggook" and args else None)
+                else:
+                    pending = stage_sheet_backup(_platform, data, args[0] if _platform == "domeggook" and args else None)
                 if _platform == "ably":
                     added, skipped = append_unique_ably(_namespace, data, state.set_phase)
                     result = None  # legacy exporter ignores the return value
@@ -1282,6 +1295,7 @@ def main():
     print("중앙 수집기", VERSION, "연결:", BASE_URL)
     print("통합수집기 경로:", COLLECTOR_FILE)
     print("작업 PC:", WORKER_ID)
+    recover_abandoned_uploads()
     app = load_app()
     WebAgent(app).start()
 
