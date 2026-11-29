@@ -395,19 +395,19 @@ def patch_legacy_sheet_exports(module):
 
     configs = (
         ("ABLY_SOURCE", "    def export_excel(self, auto=False):",
-         "    def on_close(self):", ably_export, "to_excel("),
+         "    def on_close(self):", ably_export, ".to_excel("),
         ("KR4910_SOURCE", "    def export_excel(self, auto=False):",
-         "    def on_close(self):", market_export, "to_excel("),
+         "    def on_close(self):", market_export, ".to_excel("),
         ("ZIGZAG_SOURCE", "    def save_to_excel(self):",
          "\n# ===== run =====", zigzag_export, "wb.save("),
         ("DOMEGGOOK_SOURCE", "    def save_to_excel(self, keyword=None):",
-         None, domeggook_export, "to_excel("),
+         None, domeggook_export, ".to_excel("),
     )
     for name, start, end, replacement, old_write in configs:
         source = getattr(module, name)
         updated = replace_method(source, start, end, replacement, old_write)
         # A future standalone export must not accidentally bypass web-only policy.
-        if "to_excel(" in updated or "wb.save(" in updated:
+        if ".to_excel(" in updated or "wb.save(" in updated:
             raise RuntimeError(name + ": 다른 바탕화면 엑셀 저장 코드가 남아 있습니다.")
         compile(updated, "<sheet-only-" + name + ">", "exec")
         setattr(module, name, updated)
