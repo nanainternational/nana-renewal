@@ -211,7 +211,7 @@ class BatchResumeTests(unittest.TestCase):
 
         # Premature export must not kill the guide browser.
         with self.assertRaisesRegex(RuntimeError, "파싱 대기열 230건 미완료"):
-            namespace["upload_dataframe_to_gsheet"](object())
+            namespace["upload_dataframe_to_gsheet"]([{"상호": "A"}])
         engine._shutdown_browsers.assert_not_called()
         guide.quit.assert_not_called()
 
@@ -226,7 +226,7 @@ class BatchResumeTests(unittest.TestCase):
         state = agent.UploadState(Mock())
         agent.install_upload_tracking(app, state)
         with patch.object(agent, "append_unique_ably", return_value=(2, 0)) as upload:
-            namespace["upload_dataframe_to_gsheet"](object())
+            namespace["upload_dataframe_to_gsheet"]([{"상호": "A"}])
         engine._shutdown_browsers.assert_called_once()
         upload.assert_called_once()
         self.assertEqual(state.uploads, 1)
@@ -248,22 +248,26 @@ class BatchResumeTests(unittest.TestCase):
     def test_embedded_exporters_are_sheet_only(self):
         """Cover all four legacy embedded script patch points without GUI imports."""
         samples = {
-            "ABLY_SOURCE": """    def export_excel(self, auto=False):
+            "ABLY_SOURCE": """class FakeCollector:
+    def export_excel(self, auto=False):
         df.to_excel("Desktop.xlsx", index=False)
     def on_close(self):
         pass
 """,
-            "KR4910_SOURCE": """    def export_excel(self, auto=False):
+            "KR4910_SOURCE": """class FakeCollector:
+    def export_excel(self, auto=False):
         excel_df.to_excel("Desktop.xlsx", index=False)
     def on_close(self):
         pass
 """,
-            "ZIGZAG_SOURCE": """    def save_to_excel(self):
+            "ZIGZAG_SOURCE": """class FakeCollector:
+    def save_to_excel(self):
         wb.save("Desktop.xlsx")
 
 # ===== run =====
 """,
-            "DOMEGGOOK_SOURCE": """    def save_to_excel(self, keyword=None):
+            "DOMEGGOOK_SOURCE": """class FakeCollector:
+    def save_to_excel(self, keyword=None):
         df.to_excel("Desktop.xlsx", index=False)
 """,
         }
@@ -277,12 +281,11 @@ class BatchResumeTests(unittest.TestCase):
             compile(source, name, "exec")
 
     def test_failed_snapshot_moves_off_desktop_and_success_cleans_up(self):
-        import pandas as pd
         original = agent.CONFIG_PATH
         with tempfile.TemporaryDirectory() as folder:
             try:
                 agent.CONFIG_PATH = Path(folder) / "NanaCollector" / "agent.json"
-                rows = pd.DataFrame([{"상호": "테스트", "전화번호": "01012345678"}])
+                rows = [{"상호": "테스트", "전화번호": "01012345678"}]
                 pending = agent.stage_sheet_backup("ably", rows)
                 self.assertIn("pending_uploads", str(pending))
                 self.assertTrue(pending.exists())
@@ -297,8 +300,20 @@ class BatchResumeTests(unittest.TestCase):
             finally:
                 agent.CONFIG_PATH = original
 
+    def test_pending_files_from_previous_crash_are_preserved(self):
+        original = agent.CONFIG_PATH
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                agent.CONFIG_PATH = Path(folder) / "NanaCollector" / "agent.json"
+                pending = agent.stage_sheet_backup("ably", [{"상호": "보관"}])
+                agent.recover_abandoned_uploads()
+                self.assertFalse(pending.exists())
+                preserved = agent.CONFIG_PATH.parent / "failed_uploads" / pending.name
+                self.assertTrue(preserved.is_file())
+            finally:
+                agent.CONFIG_PATH = original
+
     def test_all_platforms_upload_directly_without_desktop_file(self):
-        import pandas as pd
         original = agent.CONFIG_PATH
         with tempfile.TemporaryDirectory() as folder:
             try:
@@ -324,13 +339,13 @@ class BatchResumeTests(unittest.TestCase):
                     agent.install_upload_tracking(tracked, state)
                     if platform == "ably":
                         with patch.object(agent, "append_unique_ably", return_value=(1, 0)):
-                            namespace["upload_dataframe_to_gsheet"](pd.DataFrame([{"상호": "A"}]))
+                            namespace["upload_dataframe_to_gsheet"]([{"상호": "A"}])
                     elif platform == "4910":
-                        namespace["upload_dataframe_to_gsheet_4910"](pd.DataFrame([{"상호": "A"}]))
+                        namespace["upload_dataframe_to_gsheet_4910"]([{"상호": "A"}])
                     elif platform == "zigzag":
                         namespace["upload_to_gsheet"]([{"업체명": "A"}], Mock())
                     else:
-                        namespace["upload_to_gsheet"](pd.DataFrame([{"공급사명": "A"}]), "batch-marker")
+                        namespace["upload_to_gsheet"]([{"공급사명": "A"}], "batch-marker")
                     self.assertEqual(state.uploads, 1, platform)
                 self.assertEqual(list((agent.CONFIG_PATH.parent / "pending_uploads").glob("*.json")), [])
                 self.assertFalse((agent.CONFIG_PATH.parent / "failed_uploads").exists())
