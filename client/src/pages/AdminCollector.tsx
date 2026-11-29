@@ -306,6 +306,12 @@ export default function AdminCollector() {
     const [major, minor, patch] = match.slice(1).map(Number);
     return major > 0 || minor > 5 || (minor === 5 && patch >= 5);
   });
+  const outdatedSheetWorkers = readyWorkers.filter((w) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(w.version);
+    if (!match) return true;
+    const [major, minor, patch] = match.slice(1).map(Number);
+    return !(major > 0 || minor > 5 || (minor === 5 && patch >= 5));
+  });
   const form = settings[editing];
   const platform = PLATFORMS.find((p) => p.id === editing)!;
   const update = (patch: Partial<CollectorSettings>) => {
@@ -474,6 +480,7 @@ export default function AdminCollector() {
               </div>
               {editing === "ably" && !safeAblyWorker && readyWorkers.length > 0 && <div className="collector-inline-help"><AlertCircle size={15} /><span>이전 연결 프로그램에서는 신규 에이블리 업체가 구글시트의 기존 행을 덮어쓸 수 있습니다. 두 PC에 최신 연결 프로그램(0.4.1 이상)을 설치한 뒤 수집하세요.</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
               {editing === "ably" && form.ablyTop10 && readyWorkers.length > 0 && !rankedAblyWorker && <div className="collector-inline-help"><AlertCircle size={15} /><span>구글시트 직접 저장을 사용하려면 작업 PC 연결 프로그램 0.5.5 이상으로 업데이트하세요.</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
+              {outdatedSheetWorkers.length > 0 && <div className="collector-inline-help"><AlertCircle size={15} /><span>바탕화면 엑셀 생성을 중단하려면 연결된 모든 수집 PC를 0.5.5 이상으로 업데이트하세요. 이전 버전 PC: {outdatedSheetWorkers.map((w) => w.worker_name || w.worker_id).join(", ")}</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
               {!readyWorkers.length && <div className="collector-inline-help"><AlertCircle size={15} /><span>{connected.length ? "웹 설정을 사용할 수 있도록 PC 프로그램을 업데이트해 주세요." : "수집 PC가 연결되면 시작할 수 있어요."}</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
             </div>
           </section>
