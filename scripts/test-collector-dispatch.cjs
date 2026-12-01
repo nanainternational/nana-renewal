@@ -16,15 +16,15 @@ const { claimCollectorJobSql: sql, registerCollectorRoutes } = require('../serve
 Module._load = originalLoad;
 (async () => {
   const db = new PGlite();
-  await db.exec(`CREATE TABLE collector_workers(worker_id text PRIMARY KEY, web_settings boolean DEFAULT true, max_parallel int DEFAULT 4,
+  await db.exec(`CREATE TABLE collector_workers(worker_id text PRIMARY KEY, version text, web_settings boolean DEFAULT true, max_parallel int DEFAULT 4,
     last_seen timestamptz DEFAULT now(), last_poll timestamptz DEFAULT now(), poll_platforms text[], metrics jsonb);
     CREATE TABLE collector_jobs(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), platform text, settings jsonb DEFAULT '{}', status text DEFAULT 'queued',
     worker_id text, created_at timestamptz DEFAULT now(), started_at timestamptz, updated_at timestamptz, message text);`);
-  const worker = (id, free, extra={}) => db.query(`INSERT INTO collector_workers(worker_id,metrics,max_parallel,web_settings,poll_platforms,last_poll,last_seen)
-    VALUES($1,$2::jsonb,$3,$4,$5::text[],$6,$7)`, [id, free===null?null:JSON.stringify({memory_total_gb:extra.total||16,memory_used_gb:(extra.total||16)-free,
+  const worker = (id, free, extra={}) => db.query(`INSERT INTO collector_workers(worker_id,metrics,max_parallel,web_settings,poll_platforms,last_poll,last_seen,version)
+    VALUES($1,$2::jsonb,$3,$4,$5::text[],$6,$7,$8)`, [id, free===null?null:JSON.stringify({memory_total_gb:extra.total||16,memory_used_gb:(extra.total||16)-free,
       sampled_at:new Date(Date.now()+(extra.sampleOffset||0)).toISOString()}),extra.cap||4,extra.web??true,extra.platforms??null,
-      new Date(Date.now()+(extra.pollOffset||0)),new Date(Date.now()+(extra.seenOffset||0))]);
-  const job = async (platform='ably', status='queued', workerId=null) => (await db.query(`INSERT INTO collector_jobs(platform,status,worker_id) VALUES($1,$2,$3) RETURNING id`,[platform,status,workerId])).rows[0].id;
+      new Date(Date.now()+(extra.pollOffset||0)),new Date(Date.now()+(extra.seenOffset||0)),extra.version||'0.5.6']);
+  const job = async (platform='ably', status='queued', workerId=null, settings={}) => (await db.query(`INSERT INTO collector_jobs(platform,status,worker_id,settings) VALUES($1,$2,$3,$4::jsonb) RETURNING id`,[platform,status,workerId,JSON.stringify(settings)])).rows[0].id;
   const claim = async (id, web=true, platforms=null) => (await db.query(sql,[id,web,platforms])).rows;
   const reset = () => db.exec('TRUNCATE collector_jobs,collector_workers');
   await worker('low',4);await worker('high',12,{total:32});await job();
@@ -50,11 +50,21 @@ Module._load = originalLoad;
   await db.query('UPDATE collector_workers SET poll_platforms=ARRAY[\'zigzag\']');assert.equal((await claim('only')).length,0);
   await db.query('UPDATE collector_workers SET poll_platforms=NULL');await db.query('UPDATE collector_jobs SET status=\'cancelled\'');assert.equal((await claim('only')).length,0);
   await reset();await worker('a',4);await job();await db.exec('BEGIN');assert.equal((await claim('a')).length,1);await db.exec('ROLLBACK');assert.equal((await claim('a')).length,1,'Rollback leaves job queued');
+  await reset();
+  await worker('excel-agent', 12, {version: '0.4.1'});
+  await worker('sheets-agent', 8, {version: '0.5.5'});
+  await worker('ranked-agent', 4, {version: '0.5.6'});
+  await job('ably', 'queued', null, {ablyTop10: true});
+  assert.equal((await claim('sheets-agent')).length, 0);
+  assert.equal((await claim('ranked-agent')).length, 1, 'Ranked jobs require the staged parser');
+  await job('zigzag');
+  assert.equal((await claim('excel-agent')).length, 0);
+  assert.equal((await claim('sheets-agent')).length, 1, 'Ordinary jobs require Sheets-only exports');
   const routesDb = new PGlite();
   await routesDb.exec('CREATE ROLE anon; CREATE ROLE authenticated;');
   routePool = {query: routesDb.query.bind(routesDb), connect: async()=>({query:routesDb.query.bind(routesDb),release(){}})};
   const routes = new Map();
-  registerCollectorRoutes(Object.fromEntries(['get','post','put'].map(method=>[method,(url,fn)=>routes.set(method+url,fn)])), async()=>({admin:{role:'OWNER'},email:'test@example.test'}));
+  registerCollectorRoutes(Object.fromEntries(['get','post','put','delete'].map(method=>[method,(url,fn)=>routes.set(method+url,fn)])), async()=>({admin:{role:'OWNER'},email:'test@example.test'}));
   process.env.SESSION_SECRET='s'.repeat(40);process.env.COLLECTOR_WORKER_TOKEN='t'.repeat(40);
   const request=(method,url,body={},params={})=>new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>reject(Error('Route timeout')),5000);
@@ -62,7 +72,7 @@ Module._load = originalLoad;
     const res={code:200,headersSent:false,status(n){this.code=n;return this},json(data){clearTimeout(timer);this.headersSent=true;resolve({code:this.code,data})}};
     routes.get(method+url)(req,res);
   });
-  const heartbeat={worker_id:'rename-pc',worker_name:'ORIGINAL-HOST',web_settings:true,max_parallel:4};
+  const heartbeat={worker_id:'rename-pc',worker_name:'ORIGINAL-HOST',version:'0.5.6',web_settings:true,max_parallel:4};
   assert.equal((await request('post','/api/internal/collector/heartbeat',heartbeat)).code,200,'Actual schema initialization succeeds');
   assert.equal((await request('put','/api/admin/collector/workers/:id/name',{name:'  사무실 PC  '},{id:'rename-pc'})).data.worker.worker_name,'사무실 PC');
   await request('post','/api/internal/collector/heartbeat',heartbeat);

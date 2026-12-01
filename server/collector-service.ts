@@ -3,7 +3,8 @@ import crypto from "crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getPgPool } from "./credits";
-import { validateCollectorSettings } from "../shared/collector-settings";
+import { ABLY_RANKED_AGENT_PATTERN, SHEETS_ONLY_AGENT_PATTERN, supportsAblyRankedCollection,
+  supportsSheetsOnlyCollection, validateCollectorSettings } from "../shared/collector-settings";
 
 type AdminLookup = (req: Request) => Promise<{ admin: any | null; reason?: string; email?: string }>;
 type Platform = "ably" | "4910" | "zigzag" | "domeggook";
@@ -213,6 +214,7 @@ export const claimCollectorJobSql = `
     CROSS JOIN LATERAL (SELECT count(*) AS active_count FROM public.collector_jobs
       WHERE worker_id=w.worker_id AND status IN ('running','cancel_requested')) running
     WHERE w.last_seen > now()-interval '60 seconds' AND w.last_poll > now()-interval '15 seconds'
+      AND w.version ~ '${SHEETS_ONLY_AGENT_PATTERN}'
       AND running.active_count < w.max_parallel
   ), chosen AS (
     SELECT j.id FROM public.collector_jobs j
@@ -220,6 +222,8 @@ export const claimCollectorJobSql = `
       AND ($3::text[] IS NULL OR j.platform=ANY($3::text[]))
       AND $1=(SELECT w.worker_id FROM eligible w
         WHERE (j.settings IS NULL OR w.web_settings) AND (w.poll_platforms IS NULL OR j.platform=ANY(w.poll_platforms))
+          AND (j.platform <> 'ably' OR COALESCE(j.settings->>'ablyTop10','false') <> 'true'
+            OR w.version ~ '${ABLY_RANKED_AGENT_PATTERN}')
         ORDER BY w.free_gb DESC NULLS LAST, w.active_count, w.worker_id LIMIT 1)
     ORDER BY j.created_at, j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1
   ) UPDATE public.collector_jobs j SET status='running',worker_id=$1,
@@ -415,6 +419,13 @@ export function registerCollectorRoutes(app: Express, getCurrentAdmin: AdminLook
     if (!compatible.rows.length) return res.status(409).json({ ok: false, error: "agent_update_required" });
     if (platform === "ably" && !compatible.rows.some((w: any) => safeAblyVersion(w.version))) {
       return res.status(409).json({ ok: false, error: "ably_agent_update_required" });
+    }
+    if (!compatible.rows.some((w: any) => supportsSheetsOnlyCollection(w.version))) {
+      return res.status(409).json({ ok: false, error: "sheets_only_agent_update_required" });
+    }
+    if (platform === "ably" && settings.ablyTop10 &&
+        !compatible.rows.some((w: any) => supportsAblyRankedCollection(w.version))) {
+      return res.status(409).json({ ok: false, error: "ably_top10_agent_update_required" });
     }
     const { email } = await getCurrentAdmin(req);
     try {

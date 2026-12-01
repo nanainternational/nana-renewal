@@ -26,7 +26,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-VERSION = "0.4.1"
+VERSION = "0.5.6"
 BASE_URL = os.environ.get("COLLECTOR_API_BASE", "https://nanainter.com").rstrip("/")
 CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".config"))) / "NanaCollector" / "agent.json"
 
@@ -65,6 +65,68 @@ PLATFORM_METHODS = {
 }
 FAILURE_WORDS = ("오류", "실패", "차단", "접근 제한", "❌", "error")
 UPLOAD_LOCK = threading.RLock()
+
+ABLY_RANK_URL = "https://mobile.a-bly.com/search/search-helper?show_keyboard=true"
+
+
+def parse_ably_rankings(text):
+    """Only accept an explicitly labelled top-ten list, not arbitrary search suggestions."""
+    import unicodedata
+    lines = [unicodedata.normalize("NFKC", part).strip() for part in text.splitlines()]
+    lines = [line for line in lines if line]
+    anchor = next((i for i, line in enumerate(lines) if "인기 검색어" in line or
+                   "인기검색어" in line or "실시간 검색어" in line), None)
+    if anchor is None:
+        raise RuntimeError("에이블리 인기 검색어 영역을 찾지 못했습니다.")
+    section = lines[anchor + 1:anchor + 55]
+    found = {}
+    for i, line in enumerate(section):
+        match = re.match(r"^(10|[1-9])\s*[.위]?\s+(.{1,70})$", line)
+        if match:
+            rank, keyword = int(match.group(1)), match.group(2).strip()
+        elif re.fullmatch(r"(?:10|[1-9])위?", line) and i + 1 < len(section):
+            rank, keyword = int(line.rstrip("위")), section[i + 1].strip()
+        else:
+            continue
+        keyword = re.sub(r"\s+(?:NEW|HOT|상승|하락|유지)\s*$", "", keyword, flags=re.I).strip()
+        if re.fullmatch(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9\s+&/()._-]{0,69}", keyword):
+            found.setdefault(rank, keyword)
+        if len(found) == 10:
+            break
+    if sorted(found) != list(range(1, 11)) or len(set(found.values())) != 10:
+        raise RuntimeError("인기 검색어 1~10위를 검증하지 못했습니다. 임의 키워드로 실행하지 않습니다.")
+    return [found[i] for i in range(1, 11)]
+
+def get_ably_top10(headless=True):
+    """Read the public search-helper with a disposable Chrome session, without bypassing restrictions."""
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    options = Options()
+    if headless:
+        options.add_argument("--headless=new")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1100,1300")
+    driver = webdriver.Chrome(options=options)
+    try:
+        driver.set_page_load_timeout(35)
+        driver.get(ABLY_RANK_URL)
+        deadline = time.monotonic() + 25
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                content = driver.execute_script("return document.body ? document.body.innerText : ''") or ""
+                return parse_ably_rankings(content)
+            except RuntimeError as exc:
+                last_error = exc
+                time.sleep(1)
+        raise RuntimeError(str(last_error or "인기검색어를 읽지 못했습니다."))
+    finally:
+        driver.quit()
+
+def ably_keyword_url(keyword):
+    from urllib.parse import urlencode
+    return "https://mobile.a-bly.com/search/search-result?" + urlencode({"query": keyword, "search_type": "POPULAR"})
+
 
 
 def apply_settings(app, platform, settings):
@@ -146,6 +208,273 @@ def request(method, path, payload=None):
     return response.json()
 
 
+
+def patch_legacy_sheet_exports(module):
+    """Run all four legacy collectors without writing XLSX/temporary pictures to Desktop.
+
+    Replace only final exporter methods in the embedded scripts, before GUI creation.
+    Reject a changed/incompatible legacy source instead of silently leaving file writes.
+    """
+    def replace_method(source, start, end, replacement, old_write):
+        if source.count(start) != 1 or (end and source.count(end) != 1):
+            raise RuntimeError("통합수집기 저장 함수 구조 변경 · 바탕화면 저장 방지 패치 적용 불가")
+        begin = source.index(start)
+        finish = source.index(end, begin + len(start)) if end else len(source)
+        if old_write not in source[begin:finish]:
+            raise RuntimeError("기존 수집기의 엑셀 저장 함수를 확인하지 못했습니다.")
+        return source[:begin] + replacement + source[finish:]
+
+    ably_export = '''
+    def export_excel(self, auto=False):
+        if not self.parsed_rows:
+            return
+        df = pd.DataFrame(self.parsed_rows)
+        if "URL" in df.columns:
+            df = df.drop_duplicates(subset=["URL"], keep="first")
+        columns = ["상호", "대표자명", "전화번호", "이메일", "주소",
+                   "사업자등록번호", "통신판매업신고번호"]
+        for column in columns:
+            if column not in df.columns:
+                df[column] = ""
+        df = df[columns]
+        try:
+            upload_dataframe_to_gsheet(df)
+            if not auto:
+                messagebox.showinfo("완료", f"구글시트 저장 요청 {len(df)}건")
+        except Exception as exc:
+            print(f"에이블리 구글시트 저장 실패: {exc}")
+            if not auto:
+                messagebox.showerror("오류", f"구글시트 저장 실패: {exc}")
+
+'''
+    market_export = '''
+    def export_excel(self, auto=False):
+        if not self.parsed_rows:
+            return
+        df = pd.DataFrame(self.parsed_rows)
+        if "market_sno" in df.columns:
+            has_market = df["market_sno"].astype(str).str.strip() != ""
+            a = df[has_market].drop_duplicates(subset=["market_sno"], keep="first")
+            b = df[~has_market]
+            if "URL" in b.columns:
+                b = b.drop_duplicates(subset=["URL"], keep="first")
+            df = pd.concat([a, b], ignore_index=True)
+        elif "URL" in df.columns:
+            df = df.drop_duplicates(subset=["URL"], keep="first")
+        try:
+            added, skipped, indexed = upload_dataframe_to_gsheet_4910(df)
+            self.auto_saved = True
+            print(f"[4910 저장 요약] 신규 {added}건 / 중복 {skipped}건 / 인덱스 {indexed}개")
+            if not auto:
+                messagebox.showinfo("완료", f"구글시트 신규 {added}건, 중복 {skipped}건")
+        except Exception as exc:
+            print(f"4910 구글시트 저장 실패: {exc}")
+            if not auto:
+                messagebox.showerror("오류", f"구글시트 저장 실패: {exc}")
+
+'''
+    zigzag_export = '''
+    def save_to_excel(self):
+        if not self.results:
+            self.status_label.configure(text="[INFO] 저장할 데이터가 없습니다.")
+            return
+        data_snapshot = list(self.results)
+        added = upload_to_gsheet(data_snapshot, self.log)
+        self.status_label.configure(text=f"[INFO] 구글시트 신규 {added}건")
+        self.log(f"[SAVE] 구글시트 저장 요청 완료 · 신규 {added}건")
+
+'''
+    domeggook_export = '''
+    def save_to_excel(self, keyword=None):
+        if not self.results:
+            self.status_label.configure(text="❌ 저장할 데이터가 없습니다.")
+            return
+        keyword_str = keyword.replace(" ", "_") if keyword else "결과"
+        source = f"domeggook_{keyword_str}_{datetime.now():%Y%m%d_%H%M%S}"
+        df = pd.DataFrame(self.results)
+        try:
+            added, skipped = upload_to_gsheet(df, source)
+            self.status_label.configure(text=f"✅ 구글시트 신규 {added}건 / 중복 {skipped}건")
+            self.result_text.insert("end", f"✅ '{keyword_str}' 시트 {added}건 추가 · 중복 {skipped}건\n")
+            self.result_text.see("end")
+        except Exception as exc:
+            self.status_label.configure(text="⚠️ 구글시트 업로드 실패 · 복구 파일 확인")
+            self.result_text.insert("end", f"⚠️ 구글시트 업로드 실패: {exc}\n")
+            self.result_text.see("end")
+'''
+    # Escaped newlines in the embedded legacy source must remain escaped Python
+    # literals, not literal linebreaks inside a quoted string.
+    domeggook_export = domeggook_export.replace('건\n")', '건\\n")').replace('{exc}\n")', '{exc}\\n")')
+
+    configs = (
+        ("ABLY_SOURCE", "    def export_excel(self, auto=False):",
+         "    def on_close(self):", ably_export, ".to_excel("),
+        ("KR4910_SOURCE", "    def export_excel(self, auto=False):",
+         "    def on_close(self):", market_export, ".to_excel("),
+        ("ZIGZAG_SOURCE", "    def save_to_excel(self):",
+         "\n# ===== run =====", zigzag_export, "wb.save("),
+        ("DOMEGGOOK_SOURCE", "    def save_to_excel(self, keyword=None):",
+         None, domeggook_export, ".to_excel("),
+    )
+    for name, start, end, replacement, old_write in configs:
+        source = getattr(module, name)
+        updated = replace_method(source, start, end, replacement, old_write)
+        # A future standalone export must not accidentally bypass web-only policy.
+        if ".to_excel(" in updated or "wb.save(" in updated:
+            raise RuntimeError(name + ": 다른 바탕화면 엑셀 저장 코드가 남아 있습니다.")
+        compile(updated, "<sheet-only-" + name + ">", "exec")
+        setattr(module, name, updated)
+
+
+def stage_sheet_backup(platform, data, source_file=None):
+    """Stage a recoverable snapshot inside local app data until Sheet succeeds."""
+    import secrets
+    if hasattr(data, "to_dict"):
+        rows = data.fillna("").to_dict("records")
+    else:
+        rows = list(data)
+    directory = CONFIG_PATH.parent / "pending_uploads"
+    directory.mkdir(parents=True, exist_ok=True)
+    filename = f"{platform}_{datetime.now():%Y%m%d_%H%M%S_%f}_{secrets.token_hex(4)}.json"
+    path = directory / filename
+    temp = path.with_suffix(".tmp")
+    payload = {"platform": platform, "created_at": datetime.now().isoformat(),
+               "source_file": source_file, "rows": rows}
+    temp.write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+    temp.replace(path)
+    return path
+
+
+def preserve_failed_upload(path):
+    if not path:
+        return None
+    directory = CONFIG_PATH.parent / "failed_uploads"
+    directory.mkdir(parents=True, exist_ok=True)
+    backup = directory / path.name
+    path.replace(backup)
+    return backup
+
+
+def recover_abandoned_uploads():
+    """Previous process crashes leave pending JSON; retain it as failed, never discard."""
+    directory = CONFIG_PATH.parent / "pending_uploads"
+    if directory.is_dir():
+        for pending in directory.glob("*.json"):
+            try:
+                preserve_failed_upload(pending)
+            except OSError as exc:
+                print("[이전 업로드 복구 보존 실패]", str(pending), str(exc)[:160], flush=True)
+
+
+def clear_pending_upload(path):
+    if path:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print("[임시 데이터 정리 실패]", str(path), str(exc)[:150], flush=True)
+
+
+def patch_ably_ranked_engine(module):
+    """Use successive list and detail Chrome sessions for each ranked keyword."""
+    source = module.ABLY_SOURCE
+
+    def edit(before, after):
+        nonlocal source
+        if source.count(before) != 1:
+            raise RuntimeError("에이블리 수집기 구조가 변경되어 순차 파싱을 적용할 수 없습니다.")
+        source = source.replace(before, after, 1)
+
+    edit(
+        "        self.stop_evt.clear()",
+        """        self.stop_evt.clear()
+        self._web_listing_complete = False
+        self._web_parser_drained = False
+        self._web_detail_errors = 0""",
+    )
+    edit(
+        """            self.guide_driver = self._create_driver(
+                pos=right_pos, size=size, enable_perf_log=False,
+                block_media=True, pls="eager"
+            )""",
+        """            if not getattr(self, "_web_ranked", False):
+                self.guide_driver = self._create_driver(
+                    pos=right_pos, size=size, enable_perf_log=False,
+                    block_media=True, pls="eager"
+                )""",
+    )
+    edit(
+        "            self._start_parser()\n            self.run_dual(target)",
+        """            if not getattr(self, "_web_ranked", False):
+                self._start_parser()
+            self.run_dual(target)""",
+    )
+    edit(
+        "            stable_rounds = 0\n            self.status.configure",
+        "            stable_rounds = 0\n            ranked = getattr(self, \"_web_ranked\", False)\n            self.status.configure",
+    )
+    edit(
+        "                    if moved or grew or not at_bottom:",
+        """                    if (moved or grew or not at_bottom
+                            or ranked and (not (dom_set or api_set) or self.cdp_pending)):""",
+    )
+    edit(
+        "                if stable_rounds >= 10:",
+        "                if stable_rounds >= 10:\n                    self._web_listing_complete = True",
+    )
+    edit(
+        '            if self.stop_evt.is_set():\n                print(f"{ts()}[중지 정리]',
+        """            if ranked:
+                self._web_listing_complete = self._web_listing_complete or len(self.urls) >= target
+                if not self.stop_evt.is_set() and not self._web_listing_complete:
+                    raise RuntimeError("목록 수집 종료를 확인하지 못했습니다.")
+                self._web_phase("closing_list", "목록 Chrome 종료 중", 65)
+                if self.list_driver:
+                    self.list_driver.quit()
+                    self.list_driver = None
+                if not self.stop_evt.is_set() and self.queue.unfinished_tasks:
+                    self._web_phase("parsing", "목록 Chrome 종료 · 상세 파싱 시작", 70)
+                    self._start_parser()
+
+            if self.stop_evt.is_set():
+                print(f"{ts()}[중지 정리]""",
+    )
+    edit(
+        "            self._stop_parser()\n\n            stopped = self.stop_evt.is_set()",
+        """            stopped = self.stop_evt.is_set()
+            self._web_parser_drained = not stopped and self.queue.unfinished_tasks == 0
+            self._stop_parser()""",
+    )
+    edit(
+        '            except Exception as e:\n                print(f"{ts()}⚠️ 파서 예외: {e}")',
+        """            except Exception as e:
+                self._web_detail_errors += 1
+                print(f"{ts()}⚠️ 파서 예외: {e}")""",
+    )
+    edit(
+        "            if not ok:\n                return info",
+        """            if not ok:
+                if getattr(self, "_web_ranked", False) and not self.stop_evt.is_set():
+                    raise RuntimeError("상세 페이지 연결에 실패했습니다.")
+                return info""",
+    )
+    edit(
+        """        except (TimeoutException, NoSuchWindowException):
+            pass
+        except Exception as e:
+            print(f"{ts()}❌ 가이드 파싱 오류: {e}")""",
+        """        except (TimeoutException, NoSuchWindowException):
+            if getattr(self, "_web_ranked", False):
+                raise
+        except Exception as e:
+            if getattr(self, "_web_ranked", False):
+                raise
+            print(f"{ts()}❌ 가이드 파싱 오류: {e}")""",
+    )
+    source = source.replace("엑셀/구글시트에 저장합니다.", "구글시트에 저장합니다.")
+    compile(source, "<ably-ranked>", "exec")
+    module.ABLY_SOURCE = source
+
+
 def load_app():
     global COLLECTOR_FILE
     if not COLLECTOR_FILE.is_file():
@@ -169,6 +498,8 @@ def load_app():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    patch_legacy_sheet_exports(module)
+    patch_ably_ranked_engine(module)
     return module.UnifiedCollectorApp()
 
 
@@ -200,7 +531,7 @@ def append_unique_ably(namespace, dataframe, phase):
     """Filter before append; never delete existing rows or collapse blank phone/email cells."""
     import gspread
     rows = dataframe.fillna("").to_dict("records")
-    phase("connecting", "엑셀 저장 완료 · Google 시트 연결 중", 88)
+    phase("connecting", "파싱 완료 · Google 시트 연결 중", 88)
     sheet = namespace["get_gspread_client"]().open_by_key(namespace["SPREADSHEET_ID"])
     columns = list(namespace["GS_COLUMNS"])
     try:
@@ -274,7 +605,7 @@ class UploadState:
         with self.lock:
             if not self.error:
                 self.error = message
-        self.set_phase("upload_failed", message + " · 엑셀 결과는 PC에 보존됩니다.", 90)
+        self.set_phase("upload_failed", message + " · 실패 데이터 복구파일을 확인하세요.", 90)
 
     def summary(self):
         with self.lock:
@@ -284,6 +615,8 @@ class UploadState:
 def install_upload_tracking(app, state):
     """Adapt legacy engines without editing originals, including errors they otherwise swallow."""
     for platform, namespace in app.namespaces.items():
+        if platform == "ably":
+            app.collectors[platform]._web_phase = state.set_phase
         original_print = namespace.get("print", print)
         def tracked_print(*args, _original=original_print, **kwargs):
             text = " ".join(str(arg) for arg in args)
@@ -331,13 +664,22 @@ def install_upload_tracking(app, state):
                 "zigzag": "upload_to_gsheet", "domeggook": "upload_to_gsheet"}[platform]
         original_upload = namespace[name]
         def upload(data, *args, _original=original_upload, _platform=platform, _namespace=namespace, **kwargs):
+            pending = None
             state.uploading = True
-            state.set_phase("saving", "엑셀 저장 완료 · 중복 정리와 Google 시트 업로드 준비", 87)
+            state.set_phase("saving", "파싱 완료 · 중복 정리와 Google 시트 업로드 준비", 87)
             try:
                 if _platform in ("ably", "4910"):
-                    # These engines finish/join parsing before their one final export.
-                    # Release Chrome before waiting for Google authentication/upload.
-                    app.collectors[_platform]._shutdown_browsers()
+                    # ABLY normally drains the parser queue before exporting.
+                    # Never close the active guide browser for an unfinished queue.
+                    collector = app.collectors[_platform]
+                    if _platform == "ably":
+                        unfinished = collector.queue.unfinished_tasks
+                        if unfinished and not collector.stop_evt.is_set():
+                            raise RuntimeError(f"파싱 대기열 {unfinished}건 미완료")
+                    pending = stage_sheet_backup(_platform, data, args[0] if _platform == "domeggook" and args else None)
+                    collector._shutdown_browsers()
+                else:
+                    pending = stage_sheet_backup(_platform, data, args[0] if _platform == "domeggook" and args else None)
                 if _platform == "ably":
                     added, skipped = append_unique_ably(_namespace, data, state.set_phase)
                     result = None  # legacy exporter ignores the return value
@@ -356,14 +698,23 @@ def install_upload_tracking(app, state):
                         added, skipped = result[:2]
                     else:
                         added, skipped = int(result), max(0, len(data) - int(result))
-                if not state.error:
-                    state.added += added
-                    state.skipped += skipped
-                    state.uploads += 1
-                    state.set_phase("uploaded", state.summary(), 98)
+                if state.error:
+                    raise RuntimeError(state.error)
+                state.added += added
+                state.skipped += skipped
+                state.uploads += 1
+                state.set_phase("uploaded", state.summary(), 98)
+                clear_pending_upload(pending)
                 return result
-            except Exception:
-                state.fail("Google 시트 업로드 실패 · 계정 권한, 열 이름 또는 연결을 확인하세요")
+            except Exception as exc:
+                try:
+                    backup = preserve_failed_upload(pending)
+                    message = ("Google 시트 저장 실패 · 복구 파일: " + str(backup)) if backup else (
+                        "Google 시트 업로드 전 오류 · " + str(exc)[:160])
+                except Exception as backup_exc:
+                    message = "구글시트 실패 · 복구파일 저장 실패: " + str(backup_exc)[:160]
+                state.fail(message)
+                state.set_phase("upload_failed", message, 90)
                 raise
             finally:
                 state.uploading = False
@@ -397,6 +748,7 @@ class PlatformRunner:
         self.connection_status = "연결 확인 중"
         self.tray = None
         self.upload_state = UploadState(self.send_report)
+        self.ably_cycle = None
         tracked = app if platform is None else SimpleNamespace(
             namespaces={platform: app.namespaces[platform]} if platform in app.namespaces else {},
             collectors=app.collectors)
@@ -431,6 +783,7 @@ class PlatformRunner:
             self.active = None
         self.stop_requested = False
         self.seen_alive = False
+        self.ably_cycle = None
         self.last_message = ""
         self.last_reported_at = 0.0
 
@@ -460,13 +813,70 @@ class PlatformRunner:
         self.last_reported_at = 0
         self.upload_state.reset()
         try:
-            apply_settings(self.app, platform, job.get("settings"))
+            settings = job.get("settings") or {}
+            if platform == "ably" and settings.get("ablyTop10"):
+                keywords = get_ably_top10(headless=settings.get("headless", True))
+                self.ably_cycle = {"keywords": keywords, "index": 0, "added": 0, "skipped": 0}
+                self.start_ably_keyword()
+                return
+            apply_settings(self.app, platform, settings)
             collector = self.app.collectors[platform]
+            if platform == "ably":
+                collector._web_ranked = False
             getattr(collector, PLATFORM_METHODS[platform])()
             self.send_report("running", "중앙 수집기에서 " + platform + " 시작 명령 실행")
         except Exception as exc:
             self.finish("failed", "시작 오류: " + str(exc))
             return
+
+    def start_ably_keyword(self):
+        cycle = self.ably_cycle
+        index = cycle["index"]
+        keyword = cycle["keywords"][index]
+        settings = dict(self.snapshot()["settings"])
+        settings["url"] = ably_keyword_url(keyword)
+        collector = self.app.collectors["ably"]
+        collector._web_ranked = True
+        self.upload_state.reset()
+        self.started_at = time.monotonic()
+        self.last_message = ""
+        self.last_reported_at = 0
+        apply_settings(self.app, "ably", settings)
+        self.send_report("running", f"에이블리 {index + 1}/10위 [{keyword}] · URL 수집 시작")
+        previous_worker = getattr(collector, "worker", None)
+        collector.start()
+        self.seen_alive = getattr(collector, "worker", None) is not previous_worker
+
+    def advance_ably_keyword(self, engine_message):
+        cycle = self.ably_cycle
+        rank = cycle["index"] + 1
+        collector = self.app.collectors["ably"]
+        if self.upload_state.error:
+            self.finish("failed", self.upload_state.error)
+            return
+        if self.stop_requested:
+            self.finish("cancelled", f"에이블리 {rank}/10위에서 중지")
+            return
+        if any(word.lower() in engine_message.lower() for word in FAILURE_WORDS):
+            self.finish("failed", f"에이블리 {rank}/10위 수집기 오류: {engine_message}")
+            return
+        if not collector._web_listing_complete or not collector._web_parser_drained or collector._web_detail_errors:
+            self.finish("failed", f"에이블리 {rank}/10위 상세 파싱 미완료 · 다음 키워드로 이동하지 않았습니다.")
+            return
+        if not self.upload_state.uploads:
+            self.finish("failed", f"에이블리 {rank}/10위 구글시트 저장 결과 미확인")
+            return
+        cycle["added"] += self.upload_state.added
+        cycle["skipped"] += self.upload_state.skipped
+        self.send_report("running", f"에이블리 {rank}/10위 파싱 및 Google 시트 저장 완료", rank * 10)
+        if rank == len(cycle["keywords"]):
+            self.finish("completed", f"1~10위 완료 · 신규 {cycle['added']}건 / 중복 제외 {cycle['skipped']}건")
+            return
+        cycle["index"] += 1
+        try:
+            self.start_ably_keyword()
+        except Exception as exc:
+            self.finish("failed", f"에이블리 {rank + 1}/10위 시작 실패: {exc}")
 
     def handle_cancel(self):
         if self.stop_requested or not self.snapshot():
@@ -511,23 +921,25 @@ class PlatformRunner:
             except Exception:
                 message = "상태 확인 중"
             engine_message = message
-            if self.upload_state.phase != "collecting":
+            if self.upload_state.phase not in ("collecting", "parsing"):
                 message = self.upload_state.message
                 self.last_message = message  # pipeline phase changes already queued a report
             elif message != self.last_message and time.monotonic() - self.last_reported_at >= POLL_SECONDS:
                 self.last_message = message
                 self.last_reported_at = time.monotonic()
                 self.send_report("running", message)
-            if self.seen_alive and not alive:
+            if self.seen_alive and not alive and self.ably_cycle:
+                self.advance_ably_keyword(engine_message)
+            elif self.seen_alive and not alive:
                 if self.upload_state.error:
-                    self.finish("failed", self.upload_state.error + " · 엑셀 결과 보존, 재업로드 필요")
+                    self.finish("failed", self.upload_state.error + " · 로컬 failed_uploads 폴더 확인")
                 elif any(term.lower() in engine_message.lower() for term in FAILURE_WORDS):
                     self.finish("failed", "수집기 오류 종료: " + engine_message)
                 elif self.upload_state.uploads:
                     self.finish("cancelled" if self.stop_requested else "completed",
                                 self.upload_state.summary() + (" · 중지 완료" if self.stop_requested else " · 작업 종료"))
                 elif self.result_count(job["platform"]):
-                    self.finish("failed", "시트 업로드 성공을 확인하지 못했습니다. 엑셀 결과를 확인하세요.")
+                    self.finish("failed", "시트 업로드 성공을 확인하지 못했습니다. 로컬 failed_uploads 폴더를 확인하세요.")
                 else:
                     self.finish("cancelled" if self.stop_requested else "completed", "수집 결과 0건 · 업로드 없이 종료")
             elif not self.seen_alive and time.monotonic() - self.started_at > 30:
@@ -733,6 +1145,7 @@ def main():
     print("중앙 수집기", VERSION, "연결:", BASE_URL)
     print("통합수집기 경로:", COLLECTOR_FILE)
     print("작업 PC:", WORKER_ID)
+    recover_abandoned_uploads()
     app = load_app()
     WebAgent(app).start()
 

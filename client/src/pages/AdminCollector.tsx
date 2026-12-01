@@ -4,7 +4,9 @@ import { API_BASE } from "@/lib/queryClient";
 import { Play, Square, RefreshCw, Monitor, ShieldCheck, AlertCircle, ArrowUpRight,
   ChevronDown, Check, CheckCircle2, Loader2, Settings2, Link2, FileSpreadsheet,
   X, Copy, Download, Clock3, SlidersHorizontal, CircleHelp } from "lucide-react";
-import { defaultCollectorSettings, validateCollectorSettings, type CollectorSettings } from "../../../shared/collector-settings";
+import { ABLY_RANKED_AGENT_VERSION, SHEETS_ONLY_AGENT_VERSION, defaultCollectorSettings,
+  supportsAblyRankedCollection, supportsSheetsOnlyCollection, validateCollectorSettings,
+  type CollectorSettings } from "../../../shared/collector-settings";
 import "./AdminCollector.css";
 
 type Platform = "ably" | "4910" | "zigzag" | "domeggook";
@@ -124,7 +126,9 @@ async function api(path: string, init?: RequestInit) {
       keyword_required: "도매꾹 검색어를 입력하세요. 여러 검색어는 쉼표로 구분합니다.",
       invalid_spreadsheet_id: "Google 시트 ID를 확인하세요.",
       agent_update_required: "PC 연결 프로그램을 최신 버전(0.3.0 이상)으로 업데이트하세요.",
-      ably_agent_update_required: "에이블리 데이터 덮어쓰기 방지를 위해 PC 연결 프로그램을 0.4.1 이상으로 업데이트하세요.",
+      ably_agent_update_required: `에이블리 수집에는 PC 연결 프로그램 ${SHEETS_ONLY_AGENT_VERSION} 이상이 필요합니다.`,
+      sheets_only_agent_update_required: `구글시트에 직접 저장하려면 PC 연결 프로그램 ${SHEETS_ONLY_AGENT_VERSION} 이상이 필요합니다.`,
+      ably_top10_agent_update_required: `인기검색어 순차 수집에는 PC 연결 프로그램 ${ABLY_RANKED_AGENT_VERSION} 이상이 필요합니다.`,
       invalid_worker_name: "PC 이름을 1~100자로 입력해 주세요. 줄바꿈이나 제어 문자는 사용할 수 없습니다.",
       worker_not_found: "해당 PC를 찾을 수 없습니다. 화면을 새로고침해 주세요.",
       worker_has_active_job: "해당 PC에서 수집 중인 작업이 있습니다. 작업이 끝난 뒤 삭제해 주세요.",
@@ -170,9 +174,11 @@ export default function AdminCollector() {
   }, [access]);
 
   const saveSettings = async (platform: Platform) => {
+    const input = settings[platform];
+    const ranked = platform === "ably" && input.ablyTop10;
     let value: CollectorSettings;
-    if (settings[platform].url.trim().split(/\r?\n/).length > 1) throw new Error("여러 줄 붙여넣기는 가능하지만, 현재 수집은 URL 한 개씩 실행합니다. 실행할 URL 하나만 남겨 주세요.");
-    try { value = validateCollectorSettings(platform, settings[platform]); }
+    if (!ranked && input.url.trim().split(/\r?\n/).length > 1) throw new Error("여러 줄 붙여넣기는 가능하지만, 현재 수집은 URL 한 개씩 실행합니다. 실행할 URL 하나만 남겨 주세요.");
+    try { value = validateCollectorSettings(platform, ranked ? { ...input, url: savedSettings[platform]?.url ?? "" } : input); }
     catch { throw new Error("해당 플랫폼의 HTTPS URL·검색어와 수집 수량, Google 시트 ID를 확인하세요."); }
     await api("/api/admin/collector/settings/" + platform, { method: "PUT", body: JSON.stringify(value) });
     setSavedSettings((current) => ({ ...current, [platform]: value }));
@@ -292,13 +298,11 @@ export default function AdminCollector() {
 
   const connected = workers.filter((w) => w.online);
   const readyWorkers = connected.filter((w) => w.web_settings);
-  const safeAblyWorker = readyWorkers.some((w) => {
-    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(w.version);
-    if (!match) return false;
-    const [major, minor, patch] = match.slice(1).map(Number);
-    return major > 0 || minor > 4 || (minor === 4 && patch >= 1);
-  });
   const form = settings[editing];
+  const rankedAbly = editing === "ably" && form.ablyTop10 === true;
+  const sheetsWorkerReady = readyWorkers.some((w) => supportsSheetsOnlyCollection(w.version));
+  const rankedWorkerReady = readyWorkers.some((w) => supportsAblyRankedCollection(w.version));
+  const compatibleWorkerReady = rankedAbly ? rankedWorkerReady : sheetsWorkerReady;
   const platform = PLATFORMS.find((p) => p.id === editing)!;
   const update = (patch: Partial<CollectorSettings>) => {
     if (patch.url !== undefined) urlEditVersion.current++;
@@ -330,9 +334,9 @@ export default function AdminCollector() {
   const activeJobs = jobs.filter((j) => ["queued", "running", "cancel_requested"].includes(j.status));
   const currentJob = activeJobs.find((j) => j.platform === editing);
   const selected = jobs.find((j) => j.id === selectedId);
-  const dirty = settingsReady && JSON.stringify(form) !== JSON.stringify(savedSettings[editing]);
+  const dirty = settingsReady && JSON.stringify(rankedAbly ? { ...form, url: savedSettings[editing]?.url ?? "" } : form) !== JSON.stringify(savedSettings[editing]);
   const blocked = !settingsReady || Boolean(busy);
-  const limitLabel = editing === "zigzag" ? "스크롤 횟수" : editing === "domeggook" ? "검색어당 페이지 수" : editing === "4910" ? "신규 마켓 목표" : "수집 목표";
+  const limitLabel = rankedAbly ? "검색어당 URL 수집 목표" : editing === "zigzag" ? "스크롤 횟수" : editing === "domeggook" ? "검색어당 페이지 수" : editing === "4910" ? "신규 마켓 목표" : "수집 목표";
   const unit = editing === "zigzag" ? "회" : editing === "domeggook" ? "페이지" : "건";
   const presets = editing === "zigzag" ? [10, 30, 100] : editing === "domeggook" ? [5, 20, 100] : [100, 500, 1000];
   const filteredJobs = jobs.filter((job) => historyFilter === "all" ||
@@ -418,7 +422,14 @@ export default function AdminCollector() {
 
             <div role="tabpanel" id="collector-platform-panel" aria-labelledby={"collector-tab-" + editing}>
               <fieldset className="collector-form" disabled={blocked}>
-                {editing !== "domeggook" && <div className="collector-field"><div className="collector-url-heading"><label htmlFor="collector-url">수집할 URL <span className="collector-required">{editing === "4910" ? "선택" : "필수"}</span></label>
+                {editing === "ably" && <label className="collector-toggle-row">
+                  <div><strong>인기검색어 1~10위 순차 수집</strong><span>각 검색어의 URL 수집, 상세 파싱, 시트 저장을 마친 뒤 다음 순위를 시작해요.</span></div>
+                  <span className="collector-switch"><input type="checkbox" checked={rankedAbly} onChange={(e) => {
+                    urlEditVersion.current++;
+                    update({ ablyTop10: e.target.checked });
+                  }} /><span /></span>
+                </label>}
+                {editing !== "domeggook" && !rankedAbly && <div className="collector-field"><div className="collector-url-heading"><label htmlFor="collector-url">수집할 URL <span className="collector-required">{editing === "4910" ? "선택" : "필수"}</span></label>
                   <div className="collector-url-actions"><button type="button" className="collector-text-button" onClick={() => { update({ url: "" }); urlInput.current?.focus(); }}>지우기</button><button type="button" className="collector-text-button" onClick={pasteUrl}>붙여넣기</button></div></div>
                   <div className="collector-input-with-icon"><Link2 size={18} /><textarea id="collector-url" ref={urlInput} rows={2} value={form.url} onChange={(e) => update({ url: e.target.value })} autoComplete="off" spellCheck={false}
                     placeholder={editing === "ably" ? "에이블리 검색 · 목록 URL을 붙여 넣으세요" : editing === "4910" ? "4910 검색 · 카테고리 URL을 붙여 넣으세요" : "지그재그 검색 · 목록 URL을 붙여 넣으세요"} /></div>
@@ -445,10 +456,12 @@ export default function AdminCollector() {
                 <div className="collector-submit-actions"><button className="collector-button secondary" disabled={blocked} onClick={async () => {
                   setBusy("save"); setError(""); setNotice(""); try { await saveSettings(editing); setNotice(platform.label + " 설정을 저장했습니다."); } catch (e: any) { setError(e.message); } finally { setBusy(""); }
                 }}>{busy === "save" ? <Loader2 size={15} className="collector-spin" /> : null}설정만 저장</button>
-                  <button className="collector-button primary" disabled={blocked || !readyWorkers.length || Boolean(currentJob) || (editing === "ably" && !safeAblyWorker)} onClick={() => run(editing)}>
+                  <button className="collector-button primary" disabled={blocked || !compatibleWorkerReady || Boolean(currentJob)} onClick={() => run(editing)}>
                     {busy === editing ? <Loader2 size={16} className="collector-spin" /> : <Play size={15} fill="currentColor" />}{busy === editing ? "요청 중" : currentJob ? "이미 진행 중" : "수집 시작"}<ArrowUpRight size={17} /></button></div>
               </div>
-              {editing === "ably" && !safeAblyWorker && readyWorkers.length > 0 && <div className="collector-inline-help"><AlertCircle size={15} /><span>이전 연결 프로그램에서는 신규 에이블리 업체가 구글시트의 기존 행을 덮어쓸 수 있습니다. 두 PC에 최신 연결 프로그램(0.4.1 이상)을 설치한 뒤 수집하세요.</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
+              {!compatibleWorkerReady && readyWorkers.length > 0 && <div className="collector-inline-help"><AlertCircle size={15} /><span>{rankedAbly
+                ? `인기검색어 순차 수집에는 PC 연결 프로그램 ${ABLY_RANKED_AGENT_VERSION} 이상이 필요합니다.`
+                : `구글시트에 직접 저장하려면 PC 연결 프로그램 ${SHEETS_ONLY_AGENT_VERSION} 이상이 필요합니다.`}</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
               {!readyWorkers.length && <div className="collector-inline-help"><AlertCircle size={15} /><span>{connected.length ? "웹 설정을 사용할 수 있도록 PC 프로그램을 업데이트해 주세요." : "수집 PC가 연결되면 시작할 수 있어요."}</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
             </div>
           </section>

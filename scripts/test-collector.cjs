@@ -7,12 +7,13 @@ require.extensions['.ts'] = (module, file) => module._compile(ts.transpileModule
 }).outputText, file);
 const queries = [];
 let compatible = true;
+let workerVersion = '0.5.6';
 let stored;
 const pool = {
   async connect() { return { query: this.query.bind(this), release() {} }; },
   async query(sql, params = []) {
     queries.push({ sql, params });
-    if (sql.startsWith('SELECT 1 FROM public.collector_workers')) return { rows: compatible ? [{}] : [] };
+    if (sql.startsWith('SELECT version FROM public.collector_workers')) return { rows: compatible ? [{version: workerVersion}] : [] };
     if (sql.startsWith('UPDATE public.collector_workers SET display_name')) return { rows: params[0] === 'test-pc' ? [{worker_id: params[0], worker_name: params[1]}] : [] };
     if (sql.startsWith('INSERT INTO public.collector_settings')) stored = JSON.parse(params[1]);
     if (sql.startsWith('INSERT INTO public.collector_jobs')) return { rows: [{ id: 'job', settings: JSON.parse(params[2]) }] };
@@ -29,7 +30,7 @@ Module._load = originalLoad;
 const { defaultCollectorSettings, validateCollectorSettings } = require('../shared/collector-settings.ts');
 const routes = new Map();
 let role = 'OWNER';
-const app = Object.fromEntries(['get', 'post', 'put'].map(method => [method, (path, handler) => routes.set(method + path, handler)]));
+const app = Object.fromEntries(['get', 'post', 'put', 'delete'].map(method => [method, (path, handler) => routes.set(method + path, handler)]));
 process.env.SESSION_SECRET = 's'.repeat(40);
 process.env.COLLECTOR_WORKER_TOKEN = 't'.repeat(40);
 registerCollectorRoutes(app, async () => ({ admin: role ? { role } : null, email: 'admin@example.test' }));
@@ -52,6 +53,9 @@ const request = (method, path, body = {}, params = {}) => new Promise((resolve, 
     assert.equal(validateWorkerMetrics({ ...metrics, ...patch }), null, 'Invalid/stale telemetry must not appear live');
   }
   const valid = { ...defaultCollectorSettings('ably'), url: 'https://m.a-bly.com/search?keyword=dress' };
+  const ranked = { ...valid, url: '', ablyTop10: true };
+  assert.equal(validateCollectorSettings('ably', ranked).ablyTop10, true);
+  assert.throws(() => validateCollectorSettings('ably', { ...ranked, ablyTop10: 'true' }));
   for (const url of ['http://m.a-bly.com/', 'https://a-bly.com.evil.test/', 'https://127.0.0.1/', 'https://user:secret@m.a-bly.com/']) {
     assert.throws(() => validateCollectorSettings('ably', { ...valid, url }));
   }
@@ -84,6 +88,10 @@ const request = (method, path, body = {}, params = {}) => new Promise((resolve, 
   assert(queries.at(-1).sql.includes('COALESCE(display_name,worker_name)'), 'Overview must prefer the saved display name');
   const created = await request('post', '/api/admin/collector/jobs', { platform: 'ably', settings: valid });
   assert.equal(created.code, 201);
+  workerVersion = '0.5.5';
+  assert.equal((await request('post', '/api/admin/collector/jobs', {platform:'ably', settings:ranked})).data.error, 'ably_top10_agent_update_required');
+  workerVersion = '0.5.6';
+  assert.equal((await request('post', '/api/admin/collector/jobs', {platform:'ably', settings:ranked})).code, 201);
   valid.url = 'https://m.a-bly.com/search?keyword=changed';
   assert.notEqual(created.data.job.settings.url, valid.url, 'Queued settings must be a snapshot');
   compatible = false;
@@ -98,7 +106,10 @@ const request = (method, path, body = {}, params = {}) => new Promise((resolve, 
   await request('post', '/api/internal/collector/next', { worker_id: 'new-agent', web_settings: true });
   assert.equal(queries.findLast(q => q.sql === claimCollectorJobSql).params[1], true);
   assert(claimCollectorJobSql.includes('j.settings'));
-  assert.deepEqual(queries.slice(-5).map(q => q.sql === claimCollectorJobSql ? 'CLAIM' : q.sql.split(' ')[0]), ['BEGIN', 'SELECT', 'UPDATE', 'CLAIM', 'COMMIT']);
+  const transactionStart = queries.findLastIndex(q => q.sql === 'BEGIN');
+  const transaction = queries.slice(transactionStart).map(q => q.sql === claimCollectorJobSql ? 'CLAIM' : q.sql.split(' ')[0]);
+  assert.equal(transaction[0], 'BEGIN');
+  assert.deepEqual(transaction.slice(-3), ['UPDATE', 'CLAIM', 'COMMIT']);
   await request('post', '/api/internal/collector/jobs/:id/report', { worker_id: 'new-agent', status: 'failed', progress: null },
     { id: '01ef4a33-1513-4fd1-9b3c-748871cd1063' });
   const reportUpdate = queries.findLast(q => q.sql.startsWith('UPDATE public.collector_jobs SET '));

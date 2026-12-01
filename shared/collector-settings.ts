@@ -9,12 +9,35 @@ export type CollectorSettings = {
   thumbnails: boolean;
   spreadsheetId: string;
   worksheet: string;
+  ablyTop10?: boolean;
 };
+
+const sheetsOnlyPatch = 5;
+const ablyRankedPatch = 6;
+export const SHEETS_ONLY_AGENT_VERSION = `0.5.${sheetsOnlyPatch}`;
+export const ABLY_RANKED_AGENT_VERSION = `0.5.${ablyRankedPatch}`;
+
+// Keep the same compatibility rules in the admin, job creation and SQL dispatch.
+const agentVersionPattern = (patch: number) =>
+  `^(0[.](5[.]([${patch}-9]|[1-9][0-9]+)|([6-9]|[1-9][0-9]+)[.][0-9]+)|[1-9][0-9]*[.][0-9]+[.][0-9]+)$`;
+export const SHEETS_ONLY_AGENT_PATTERN = agentVersionPattern(sheetsOnlyPatch);
+export const ABLY_RANKED_AGENT_PATTERN = agentVersionPattern(ablyRankedPatch);
+const sheetsOnlyAgentVersion = new RegExp(SHEETS_ONLY_AGENT_PATTERN);
+const rankedAgentVersion = new RegExp(ABLY_RANKED_AGENT_PATTERN);
+
+export function supportsSheetsOnlyCollection(value: unknown): boolean {
+  return typeof value === "string" && sheetsOnlyAgentVersion.test(value);
+}
+
+export function supportsAblyRankedCollection(value: unknown): boolean {
+  return typeof value === "string" && rankedAgentVersion.test(value);
+}
 
 export function defaultCollectorSettings(platform: CollectorPlatform): CollectorSettings {
   return { url: platform === "zigzag" ? "https://zigzag.kr/" : "", keyword: "",
     limit: 100, headless: true, autoCategory: true, emptyRounds: 5,
-    thumbnails: false, spreadsheetId: "", worksheet: "" };
+    thumbnails: false, spreadsheetId: "", worksheet: "",
+    ...(platform === "ably" ? { ablyTop10: false } : {}) };
 }
 
 const hosts: Record<CollectorPlatform, string[]> = {
@@ -26,6 +49,10 @@ export function validateCollectorSettings(platform: CollectorPlatform, input: un
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("invalid_settings");
   const value = input as Record<string, unknown>;
   const settings = defaultCollectorSettings(platform);
+  if (platform === "ably") {
+    if (value.ablyTop10 !== undefined && typeof value.ablyTop10 !== "boolean") throw new Error("invalid_settings");
+    settings.ablyTop10 = value.ablyTop10 === true;
+  }
   for (const key of ["url", "keyword", "spreadsheetId", "worksheet"] as const) {
     if (typeof value[key] !== "string") throw new Error("invalid_settings");
     settings[key] = value[key].trim();
@@ -41,7 +68,9 @@ export function validateCollectorSettings(platform: CollectorPlatform, input: un
     }
   }
   if (platform === "domeggook" && settings.url) throw new Error("keyword_required");
-  if ((platform === "ably" && !settings.url) || (platform === "zigzag" && !settings.url)) throw new Error("url_required");
+  if (!settings.url && ((platform === "ably" && !settings.ablyTop10) || platform === "zigzag")) {
+    throw new Error("url_required");
+  }
   if (platform === "domeggook" && !settings.keyword) throw new Error("keyword_required");
   for (const key of ["headless", "autoCategory", "thumbnails"] as const) {
     if (typeof value[key] !== "boolean") throw new Error("invalid_settings");
