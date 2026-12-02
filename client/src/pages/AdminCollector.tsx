@@ -17,6 +17,8 @@ type Job = {
   worker_id: string | null;
   progress: number;
   message: string;
+  ranked?: boolean;
+  ranked_start?: string | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -33,6 +35,23 @@ type Worker = {
   metrics?: { cpu_percent: number; memory_percent: number; memory_used_gb: number; memory_total_gb: number; sampled_at: string } | null;
 };
 type Event = { id: number; message: string; created_at: string };
+function rankedKeyword(job?: Job) {
+  const match = /^에이블리 (10|[1-9])\/10위 \[(.+)\] · (?:URL 수집 시작|저장된 URL)/.exec(job?.ranked_start || "");
+  if (!match) return null;
+  const rank = Number(match[1]);
+  const completed = job?.message?.includes(rank + "/10위 파싱 및 Google 시트 저장 완료") ? rank : rank - 1;
+  return { rank, keyword: match[2], completed };
+}
+function rankedLabel(job: Job) {
+  const current = rankedKeyword(job);
+  return current ? current.rank + "/10위 · " + current.keyword : "";
+}
+function eventTime(value: string) {
+  return new Date(value).toLocaleString("ko-KR", {
+    timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
+}
 const PLATFORMS: { id: Platform; label: string; mark: string; color: string }[] = [
   { id: "ably", label: "에이블리", mark: "A", color: "#ee637d" },
   { id: "4910", label: "4910", mark: "49", color: "#414650" },
@@ -333,6 +352,7 @@ export default function AdminCollector() {
   };
   const activeJobs = jobs.filter((j) => ["queued", "running", "cancel_requested"].includes(j.status));
   const currentJob = activeJobs.find((j) => j.platform === editing);
+  const currentRank = rankedKeyword(currentJob);
   const selected = jobs.find((j) => j.id === selectedId);
   const dirty = settingsReady && JSON.stringify(rankedAbly ? { ...form, url: savedSettings[editing]?.url ?? "" } : form) !== JSON.stringify(savedSettings[editing]);
   const blocked = !settingsReady || Boolean(busy);
@@ -471,14 +491,19 @@ export default function AdminCollector() {
               onRename={(id, name) => setWorkers((current) => current.map((w) => w.worker_id === id ? { ...w, worker_name: name } : w))} />)}
             <section className="collector-live-card"><div className="collector-live-heading"><h2>실행 현황</h2><span><i />실시간</span></div>
               {currentJob ? <div className="collector-current-job"><div className="collector-current-title"><span className="collector-platform-mark" style={{ backgroundColor: platform.color }}>{platform.mark}</span><strong>{platform.label}</strong><span className={"collector-badge " + statusClass(currentJob)}>{jobStatus(currentJob)}</span></div>
+                {currentJob.ranked && <div className="collector-ranked-status">
+                  <div className="collector-ranked-heading"><span>현재 인기검색어</span><strong>{currentRank ? currentRank.rank + " / 10위" : "준비 중"}</strong></div>
+                  {currentRank && <><div className="collector-ranked-keyword">{currentRank.keyword}</div><div className="collector-ranked-completion"><span>키워드 완료</span><strong>{currentRank.completed} / 10개</strong></div>
+                    <div className="collector-progress collector-ranked-progress" role="progressbar" aria-label="키워드 완료" aria-valuemin={0} aria-valuemax={10} aria-valuenow={currentRank.completed}><span style={{ width: currentRank.completed * 10 + "%" }} /></div></>}
+                </div>}
                 <p className="collector-current-message">{currentJob.message || "수집 PC에 작업을 전달하고 있습니다."}</p>
-                <div className={"collector-progress " + (!currentJob.progress ? "is-indeterminate" : "")} role="progressbar" aria-label="수집 진행 상태" aria-valuemin={0} aria-valuemax={100} aria-valuenow={currentJob.progress || undefined}><span style={currentJob.progress ? { width: Math.min(100, Math.max(0, currentJob.progress)) + "%" } : undefined} /></div>
+                {!currentJob.ranked && <div className={"collector-progress " + (!currentJob.progress ? "is-indeterminate" : "")} role="progressbar" aria-label="수집 진행 상태" aria-valuemin={0} aria-valuemax={100} aria-valuenow={currentJob.progress || undefined}><span style={currentJob.progress ? { width: Math.min(100, Math.max(0, currentJob.progress)) + "%" } : undefined} /></div>}
                 <div className="collector-current-meta"><span><Clock3 size={13} />{dateShort(currentJob.started_at || currentJob.created_at)} 시작</span><button onClick={() => openLogs(currentJob.id)}>로그 보기<ArrowUpRight size={13} /></button></div>
                 {["queued", "running"].includes(currentJob.status) && <button className="collector-stop-button" disabled={Boolean(busy)} onClick={() => cancel(currentJob)}><Square size={13} />저장 후 중지</button>}
                 {currentJob.status === "cancel_requested" && <p className="collector-stop-note">수집된 결과를 저장한 뒤 종료합니다.</p>}
               </div> : <div className="collector-ready-state"><div className="collector-ready-graphic"><span /><Monitor size={29} strokeWidth={1.4} /><i /></div><h3>{readyWorkers.length ? "시작할 준비가 됐어요" : "수집 PC를 확인해 주세요"}</h3><p>{readyWorkers.length ? "왼쪽에서 수집할 대상을 설정하면\n나머지는 수집기가 처리합니다." : workers.length ? "PC의 트레이 수집기가 실행 중인지\n확인해 주세요. 재인증은 필요하지 않을 수 있어요." : "처음 한 번 PC를 연결하면\n이곳에서 모든 수집을 관리할 수 있어요."}</p></div>}
               <div className="collector-storage-summary"><span><FileSpreadsheet size={16} />저장 위치</span><strong>{form.worksheet || (form.spreadsheetId ? "지정한 Google 시트" : "PC 기본 Google 시트")}</strong><p><Check size={13} />중복을 확인한 뒤 신규 데이터만 저장해요.</p></div>
-              {activeJobs.some((j) => j.platform !== editing) && <div className="collector-other-jobs"><span>다른 플랫폼 작업</span>{activeJobs.filter((j) => j.platform !== editing).map((j) => <button key={j.id} onClick={() => setEditing(j.platform)}><span>{PLATFORMS.find((p) => p.id === j.platform)?.label}</span><span>{jobStatus(j)}<ArrowUpRight size={13} /></span></button>)}</div>}
+              {activeJobs.some((j) => j.platform !== editing) && <div className="collector-other-jobs"><span>다른 플랫폼 작업</span>{activeJobs.filter((j) => j.platform !== editing).map((j) => <button key={j.id} onClick={() => setEditing(j.platform)}><span>{PLATFORMS.find((p) => p.id === j.platform)?.label}{rankedLabel(j) && <small className="collector-other-rank">{rankedLabel(j)}</small>}</span><span>{jobStatus(j)}<ArrowUpRight size={13} /></span></button>)}</div>}
             </section>
             <div className="collector-workflow-note"><ShieldCheck size={18} /><div><strong>남은 메모리가 많은 PC에 우선 배정해요.</strong><p>응답 중이고 실행 여유가 있는 PC 중 남은 메모리(GB)가 많은 PC를 우선합니다. 동률이면 실행 작업이 적은 PC가 먼저예요.<br />최신 측정값이 없는 PC는 후순위이며, 모두 없으면 실행 작업 수로 배정합니다. 실행 중인 작업은 이동하지 않아요.</p></div></div>
           </aside>
@@ -492,12 +517,12 @@ export default function AdminCollector() {
               const p = PLATFORMS.find((item) => item.id === job.platform)!;
               return <article key={job.id} className={"collector-history-item " + (selectedId === job.id ? "is-expanded" : "")}>
                 <div className="collector-history-row"><div className="collector-job-identity"><span className="collector-platform-mark" style={{ backgroundColor: p.color }}>{p.mark}</span><div><strong>{p.label}</strong><time dateTime={job.created_at}>{dateShort(job.created_at)}</time></div></div>
-                  <span className={"collector-badge " + statusClass(job)}>{jobStatus(job)}</span><p className="collector-job-message">{job.message || "수집 PC에 작업을 전달할 준비를 하고 있어요."}</p>
+                  <span className={"collector-badge " + statusClass(job)}>{jobStatus(job)}</span><p className="collector-job-message">{rankedLabel(job) && <strong className="collector-history-rank">{rankedLabel(job)}</strong>}{job.message || "수집 PC에 작업을 전달할 준비를 하고 있어요."}</p>
                   <div className="collector-job-actions">{["queued", "running"].includes(job.status) && <button className="collector-history-stop" disabled={Boolean(busy)} onClick={() => cancel(job)} aria-label={p.label + " 작업 저장 후 중지"}><Square size={12} />중지</button>}
                     <button className="collector-log-button" aria-expanded={selectedId === job.id} aria-controls={"collector-log-" + job.id} onClick={() => openLogs(job.id)}>로그<ChevronDown size={14} /></button></div>
                 </div>
-                {selectedId === job.id && selected && <div className="collector-log-panel" id={"collector-log-" + job.id}><div className="collector-log-heading"><strong>진행 로그</strong><span>최신순 · 5초마다 갱신</span><button aria-label="진행 로그 닫기" onClick={() => setSelectedId("")}><X size={15} /></button></div>
-                  <div className="collector-log-entries">{eventsLoading ? <p className="collector-log-empty">로그를 불러오고 있습니다.</p> : !events.length ? <p className="collector-log-empty">아직 기록된 로그가 없습니다.</p> : events.slice().reverse().map((event) => <div className="collector-log-entry" key={event.id}><time>{new Date(event.created_at).toLocaleTimeString("ko-KR", { hour12: false })}</time><span>{event.message}</span></div>)}</div>
+                {selectedId === job.id && selected && <div className="collector-log-panel" id={"collector-log-" + job.id}><div className="collector-log-heading"><strong>주요 이벤트</strong><span>최신순 · 실시간 갱신</span><button aria-label="진행 로그 닫기" onClick={() => setSelectedId("")}><X size={15} /></button></div>
+                  <div className="collector-log-entries">{eventsLoading ? <p className="collector-log-empty">로그를 불러오고 있습니다.</p> : !events.length ? <p className="collector-log-empty">아직 기록된 주요 이벤트가 없습니다.</p> : events.slice().reverse().map((event) => <div className="collector-log-entry" key={event.id}><time dateTime={event.created_at}>{eventTime(event.created_at)}</time><span>{event.message}</span></div>)}</div>
                   <p className="collector-log-id">작업 번호 {job.id}</p>
                 </div>}
               </article>;
