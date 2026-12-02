@@ -142,6 +142,13 @@
 .collector-current-title > strong { font-size: 14px; }
 .collector-current-title .collector-badge { margin-left: auto; }
 .collector-current-message { margin: 15px 0; color: #637b6c; font-size: 14px; line-height: 1.9; overflow-wrap: anywhere; }
+.collector-ranked-status { margin-top: 15px; border: 1px solid #e2ebe4; border-radius: 10px; background: #f4f8f5; padding: 14px; }
+.collector-ranked-heading, .collector-ranked-completion { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: #637b6c; }
+.collector-ranked-heading > strong { color: #397354; font-size: 16px; font-variant-numeric: tabular-nums; }
+.collector-ranked-keyword { margin: 8px 0 14px; font-size: 21px; font-weight: 700; color: #355b44; overflow-wrap: anywhere; }
+.collector-ranked-status .collector-ranked-progress { margin: 8px 0 0; }
+.collector-other-rank, .collector-history-rank { display: block; font-size: 12px; font-weight: 600; color: #397354; overflow-wrap: anywhere; }
+.collector-history-rank { margin-bottom: 3px; }
 .collector-badge { display: inline-flex; align-items: center; justify-content: center; padding: 4px 8px; font-size: 11px; font-weight: 550; border-radius: 6px; white-space: nowrap; background: #f0f3f1; color: #8a978e; }
 .collector-badge.success { color: #5b8b6c; background: #edf6ef; }
 .collector-badge.live { color: #4e7c9d; background: #edf4f9; }
@@ -187,7 +194,7 @@
 .collector-log-heading > span { color: #748a79; font-size: 11px; }
 .collector-log-heading > button { display: flex; align-items: center; color: #8eaa96; margin-left: auto; }
 .collector-log-entries { max-height: 300px; overflow: auto; padding: 7px 15px; scrollbar-color: #d3e1d7 transparent; scrollbar-width: thin; }
-.collector-log-entry { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid #f0f4f1; font-size: 12px; color: #5a7564; line-height: 1.8; }
+.collector-log-entry { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 12px; padding: 8px 0; border-bottom: 1px solid #f0f4f1; font-size: 12px; color: #5a7564; line-height: 1.8; }
 .collector-log-entry:last-child { border: none; }
 .collector-log-entry time { color: #738b7b; font-size: 11px; font-variant-numeric: tabular-nums; font-family: ui-monospace, Consolas, monospace; padding-top: 1px; }
 .collector-log-entry > span { overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -305,7 +312,7 @@
   .collector-job-actions { gap: 8px; }
   .collector-badge { font-size: 10px; padding-left: 6px; padding-right: 6px; }
   .collector-log-panel { margin-left: 12px; margin-right: 12px; }
-  .collector-log-entry { grid-template-columns: 53px minmax(0, 1fr); gap: 8px; }
+  .collector-log-entry { grid-template-columns: 100px minmax(0, 1fr); gap: 8px; }
   .collector-connection-panel { padding: 20px 18px; }
   .collector-device { padding: 11px; }
   .collector-device > svg { display: none; }

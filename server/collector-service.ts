@@ -9,6 +9,11 @@ import { ABLY_RANKED_AGENT_PATTERN, SHEETS_ONLY_AGENT_PATTERN, supportsAblyRanke
 type AdminLookup = (req: Request) => Promise<{ admin: any | null; reason?: string; email?: string }>;
 type Platform = "ably" | "4910" | "zigzag" | "domeggook";
 const PLATFORMS = new Set<Platform>(["ably", "4910", "zigzag", "domeggook"]);
+// Keep live counters in collector_jobs.message; only milestones/errors belong in the event log.
+// These regexes use syntax shared by JavaScript and PostgreSQL's regex engine.
+const RANKED_START_PATTERN = String.raw`^에이블리 (10|[1-9])/10위 \[.+\] · (URL 수집 시작|저장된 URL)`;
+const COLLECTOR_EVENT_PATTERN = "^에이블리 (10|[1-9])/10위 |목록 Chrome 종료 ·|URL 수집 완료|상세 파싱 시작|Google 시트 업로드 완료|Google 시트 저장 완료|구글시트 저장 완료|수집 시작|시작 명령 실행|수집 결과 0건|수집 완료|작업 종료|1~10위 완료|중지|실패|오류|정체|차단|접근 제한|인증 대기|인증 필요|메모리|재시도|재개|경고|중단|취소|미완료";
+const isCollectorEvent = (message: string) => new RegExp(COLLECTOR_EVENT_PATTERN, "i").test(message);
 function safeAblyVersion(value: unknown): boolean {
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(value || ""));
   if (!match) return false;
@@ -314,7 +319,14 @@ export function registerCollectorRoutes(app: Express, getCurrentAdmin: AdminLook
   app.get("/api/admin/collector/overview", admin(async (_req, res) => {
     const pool = getPgPool()!;
     const [jobs, workers] = await Promise.all([
-      pool.query("SELECT id,platform,status,created_by,worker_id,progress,message,created_at,started_at,updated_at,finished_at FROM public.collector_jobs ORDER BY created_at DESC LIMIT 60"),
+      pool.query(
+        "SELECT j.id,j.platform,j.status,j.created_by,j.worker_id,j.progress,j.message,j.created_at,j.started_at,j.updated_at,j.finished_at," +
+        "(j.platform='ably' AND COALESCE(j.settings->>'ablyTop10','false')='true') AS ranked," +
+        "CASE WHEN j.platform='ably' AND j.status IN ('queued','running','cancel_requested') AND j.settings->>'ablyTop10'='true' THEN " +
+        "(SELECT e.message FROM public.collector_job_events e WHERE e.job_id=j.id AND e.message ~ $1 ORDER BY e.id DESC LIMIT 1) END AS ranked_start " +
+        "FROM (SELECT * FROM public.collector_jobs ORDER BY created_at DESC LIMIT 60) j ORDER BY j.created_at DESC",
+        [RANKED_START_PATTERN]
+      ),
       pool.query(
         "SELECT worker_id,COALESCE(display_name,worker_name) AS worker_name,version,current_job,last_seen,web_settings,metrics,max_parallel," +
         "(last_seen > now() - interval '60 seconds') AS online " +
@@ -328,7 +340,10 @@ export function registerCollectorRoutes(app: Express, getCurrentAdmin: AdminLook
     const id = validateUuid(req.params.id);
     if (!id) return res.status(400).json({ ok: false, error: "invalid_job_id" });
     const { rows } = await getPgPool()!.query(
-      "SELECT id,message,created_at FROM public.collector_job_events WHERE job_id=$1 ORDER BY id DESC LIMIT 100", [id]
+      "SELECT e.id,e.message,e.created_at FROM public.collector_job_events e WHERE e.job_id=$1 AND " +
+      "(e.message ~* $2 OR e.id=(SELECT max(last_event.id) FROM public.collector_job_events last_event " +
+      "JOIN public.collector_jobs j ON j.id=last_event.job_id WHERE j.id=$1 AND j.status IN ('completed','cancelled','failed'))) " +
+      "ORDER BY e.id DESC LIMIT 60", [id, COLLECTOR_EVENT_PATTERN]
     );
     return res.json({ ok: true, events: rows.reverse() });
   }));
@@ -545,7 +560,7 @@ export function registerCollectorRoutes(app: Express, getCurrentAdmin: AdminLook
       }
       return res.status(409).json({ ok: false, error: "job_not_active" });
     }
-    if (message) await pool.query(
+    if (message && (status !== "running" || isCollectorEvent(message))) await pool.query(
       "INSERT INTO public.collector_job_events(job_id,message) VALUES($1,$2)", [id, message]
     );
     return res.json({ ok: true, status: rows[0].status });
