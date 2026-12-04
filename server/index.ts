@@ -29,6 +29,19 @@ app.get(/^\/(?:blog|extension|education)(?:\/.*)?$/i, (_req, res) => {
   );
 });
 
+// Temporarily pause customer-management device communication before any DB access.
+// Set CRM_DEVICE_COMMUNICATION_PAUSED=false to resume without a code change.
+const crmDeviceCommunicationPaused = process.env.CRM_DEVICE_COMMUNICATION_PAUSED !== "false";
+app.use("/api/sms-device", (req, res, next) => {
+  if (!crmDeviceCommunicationPaused) return next();
+  res.set({ "Cache-Control": "no-store", "Retry-After": "3600" });
+  if (req.method === "GET" && /^\/[^/]+\/next\/?$/i.test(req.path)) {
+    return res.json({ job: null, paused: true });
+  }
+  return res.status(503).json({ ok: false, error: "device_communication_paused", paused: true });
+});
+// Keep /api/sms/result available for already-dispatched jobs to report their outcome.
+
 // 공통 미들웨어
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
