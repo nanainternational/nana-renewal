@@ -5,7 +5,7 @@ import { Play, Square, RefreshCw, Monitor, ShieldCheck, AlertCircle, ArrowUpRigh
   ChevronDown, Check, CheckCircle2, Loader2, Settings2, Link2, FileSpreadsheet,
   X, Copy, Download, Clock3, SlidersHorizontal, CircleHelp } from "lucide-react";
 import { ABLY_RANKED_AGENT_VERSION, SHEETS_ONLY_AGENT_VERSION, defaultCollectorSettings,
-  supportsAblyRankedCollection, supportsSheetsOnlyCollection, validateCollectorSettings,
+  supports4910Ranked, supportsAblyRankedCollection, supportsSheetsOnlyCollection, validateCollectorSettings,
   type CollectorSettings } from "../../../shared/collector-settings";
 import "./AdminCollector.css";
 
@@ -36,15 +36,16 @@ type Worker = {
 };
 type Event = { id: number; message: string; created_at: string };
 function rankedKeyword(job?: Job) {
-  const match = /^에이블리 (10|[1-9])\/10위 \[(.+)\] · (?:URL 수집 시작|저장된 URL)/.exec(job?.ranked_start || "");
+  const match = /^(?:에이블리|4910) (20|1[0-9]|[1-9])\/(10|20)위 \[(.+)\] · (?:URL 수집 시작|저장된 URL)/.exec(job?.ranked_start || "");
   if (!match) return null;
   const rank = Number(match[1]);
-  const completed = job?.message?.includes(rank + "/10위 파싱 및 Google 시트 저장 완료") ? rank : rank - 1;
-  return { rank, keyword: match[2], completed };
+  const total = Number(match[2]);
+  const completed = job?.message?.includes(rank + "/" + total + "위 파싱 및 Google 시트 저장 완료") ? rank : rank - 1;
+  return { rank, total, keyword: match[3], completed };
 }
 function rankedLabel(job: Job) {
   const current = rankedKeyword(job);
-  return current ? current.rank + "/10위 · " + current.keyword : "";
+  return current ? current.rank + "/" + current.total + "위 · " + current.keyword : "";
 }
 function eventTime(value: string) {
   return new Date(value).toLocaleString("ko-KR", {
@@ -147,6 +148,7 @@ async function api(path: string, init?: RequestInit) {
       agent_update_required: "PC 연결 프로그램을 최신 버전(0.3.0 이상)으로 업데이트하세요.",
       ably_agent_update_required: `에이블리 수집에는 PC 연결 프로그램 ${SHEETS_ONLY_AGENT_VERSION} 이상이 필요합니다.`,
       sheets_only_agent_update_required: `구글시트에 직접 저장하려면 PC 연결 프로그램 ${SHEETS_ONLY_AGENT_VERSION} 이상이 필요합니다.`,
+      kr4910_agent_update_required: "4910 인기검색어에는 PC 연결 프로그램 0.5.7 이상이 필요합니다.",
       ably_top10_agent_update_required: `인기검색어 순차 수집에는 PC 연결 프로그램 ${ABLY_RANKED_AGENT_VERSION} 이상이 필요합니다.`,
       invalid_worker_name: "PC 이름을 1~100자로 입력해 주세요. 줄바꿈이나 제어 문자는 사용할 수 없습니다.",
       worker_not_found: "해당 PC를 찾을 수 없습니다. 화면을 새로고침해 주세요.",
@@ -194,7 +196,7 @@ export default function AdminCollector() {
 
   const saveSettings = async (platform: Platform) => {
     const input = settings[platform];
-    const ranked = platform === "ably" && input.ablyTop10;
+    const ranked = (platform === "ably" && input.ablyTop10) || (platform === "4910" && input.kr4910Top20);
     let value: CollectorSettings;
     if (!ranked && input.url.trim().split(/\r?\n/).length > 1) throw new Error("여러 줄 붙여넣기는 가능하지만, 현재 수집은 URL 한 개씩 실행합니다. 실행할 URL 하나만 남겨 주세요.");
     try { value = validateCollectorSettings(platform, ranked ? { ...input, url: savedSettings[platform]?.url ?? "" } : input); }
@@ -319,9 +321,10 @@ export default function AdminCollector() {
   const readyWorkers = connected.filter((w) => w.web_settings);
   const form = settings[editing];
   const rankedAbly = editing === "ably" && form.ablyTop10 === true;
+  const ranked4910 = editing === "4910" && form.kr4910Top20 === true;
   const sheetsWorkerReady = readyWorkers.some((w) => supportsSheetsOnlyCollection(w.version));
   const rankedWorkerReady = readyWorkers.some((w) => supportsAblyRankedCollection(w.version));
-  const compatibleWorkerReady = rankedAbly ? rankedWorkerReady : sheetsWorkerReady;
+  const compatibleWorkerReady = ranked4910 ? readyWorkers.some((w) => supports4910Ranked(w.version)) : rankedAbly ? rankedWorkerReady : sheetsWorkerReady;
   const platform = PLATFORMS.find((p) => p.id === editing)!;
   const update = (patch: Partial<CollectorSettings>) => {
     if (patch.url !== undefined) urlEditVersion.current++;
@@ -354,9 +357,9 @@ export default function AdminCollector() {
   const currentJob = activeJobs.find((j) => j.platform === editing);
   const currentRank = rankedKeyword(currentJob);
   const selected = jobs.find((j) => j.id === selectedId);
-  const dirty = settingsReady && JSON.stringify(rankedAbly ? { ...form, url: savedSettings[editing]?.url ?? "" } : form) !== JSON.stringify(savedSettings[editing]);
+  const dirty = settingsReady && JSON.stringify(rankedAbly || ranked4910 ? { ...form, url: savedSettings[editing]?.url ?? "" } : form) !== JSON.stringify(savedSettings[editing]);
   const blocked = !settingsReady || Boolean(busy);
-  const limitLabel = rankedAbly ? "검색어당 URL 수집 목표" : editing === "zigzag" ? "스크롤 횟수" : editing === "domeggook" ? "검색어당 페이지 수" : editing === "4910" ? "신규 마켓 목표" : "수집 목표";
+  const limitLabel = ranked4910 ? "검색어당 신규 마켓 목표" : rankedAbly ? "검색어당 URL 수집 목표" : editing === "zigzag" ? "스크롤 횟수" : editing === "domeggook" ? "검색어당 페이지 수" : editing === "4910" ? "신규 마켓 목표" : "수집 목표";
   const unit = editing === "zigzag" ? "회" : editing === "domeggook" ? "페이지" : "건";
   const presets = editing === "zigzag" ? [10, 30, 100] : editing === "domeggook" ? [5, 20, 100] : [100, 500, 1000];
   const filteredJobs = jobs.filter((job) => historyFilter === "all" ||
@@ -449,14 +452,21 @@ export default function AdminCollector() {
                     update({ ablyTop10: e.target.checked });
                   }} /><span /></span>
                 </label>}
-                {editing !== "domeggook" && !rankedAbly && <div className="collector-field"><div className="collector-url-heading"><label htmlFor="collector-url">수집할 URL <span className="collector-required">{editing === "4910" ? "선택" : "필수"}</span></label>
+                {editing === "4910" && <label className="collector-toggle-row">
+                  <div><strong>인기검색어 1~20위 순차 수집</strong><span>실시간 순위를 한 번 읽고 검색어별로 상세 수집과 시트 저장을 마친 뒤 다음 순위로 넘어가요.</span></div>
+                  <span className="collector-switch"><input type="checkbox" checked={ranked4910} onChange={(e) => {
+                    urlEditVersion.current++;
+                    update({ kr4910Top20: e.target.checked });
+                  }} /><span /></span>
+                </label>}
+                {editing !== "domeggook" && !rankedAbly && !ranked4910 && <div className="collector-field"><div className="collector-url-heading"><label htmlFor="collector-url">수집할 URL <span className="collector-required">{editing === "4910" ? "선택" : "필수"}</span></label>
                   <div className="collector-url-actions"><button type="button" className="collector-text-button" onClick={() => { update({ url: "" }); urlInput.current?.focus(); }}>지우기</button><button type="button" className="collector-text-button" onClick={pasteUrl}>붙여넣기</button></div></div>
                   <div className="collector-input-with-icon"><Link2 size={18} /><textarea id="collector-url" ref={urlInput} rows={2} value={form.url} onChange={(e) => update({ url: e.target.value })} autoComplete="off" spellCheck={false}
                     placeholder={editing === "ably" ? "에이블리 검색 · 목록 URL을 붙여 넣으세요" : editing === "4910" ? "4910 검색 · 카테고리 URL을 붙여 넣으세요" : "지그재그 검색 · 목록 URL을 붙여 넣으세요"} /></div>
                   <small>{editing === "4910" ? "URL이 없으면 검색어 또는 카테고리 자동 순회로 수집할 수 있어요." : "수집하려는 검색 결과나 목록 페이지 주소를 사용하세요."}</small>
                   <small>여러 줄도 그대로 붙여넣습니다. 수집 실행 시에는 URL 하나만 남겨 주세요.</small>
                 </div>}
-                {(editing === "4910" || editing === "domeggook") && <label className="collector-field"><span>검색어{editing === "domeggook" && <span className="collector-required">필수</span>}</span>
+                {!ranked4910 && (editing === "4910" || editing === "domeggook") && <label className="collector-field"><span>검색어{editing === "domeggook" && <span className="collector-required">필수</span>}</span>
                   <input value={form.keyword} onChange={(e) => update({ keyword: e.target.value })} placeholder={editing === "domeggook" ? "예: 원피스, 가방, 신발" : "URL 대신 사용할 검색어"} />
                   {editing === "domeggook" && <small>여러 검색어는 쉼표로 구분해 주세요.</small>}</label>}
                 <div className="collector-limit-row"><label className="collector-field"><span>{limitLabel}</span><div className="collector-number-input"><input type="number" min={1} max={10000} value={form.limit} onChange={(e) => update({ limit: Number(e.target.value) })} /><span>{unit}</span></div></label>
@@ -464,7 +474,7 @@ export default function AdminCollector() {
                 </div>
                 <label className="collector-toggle-row"><div><strong>브라우저 창 숨기기</strong><span>PC에서 브라우저 창을 띄우지 않고 수집해요.</span></div><span className="collector-switch"><input type="checkbox" checked={form.headless} onChange={(e) => update({ headless: e.target.checked })} /><span /></span></label>
                 <details className="collector-advanced"><summary><Settings2 size={16} /><span>세부 옵션 · 시트 저장 위치</span><ChevronDown size={16} /></summary><div className="collector-advanced-content">
-                  {editing === "4910" && <><label className="collector-check-row"><input type="checkbox" checked={form.autoCategory} onChange={(e) => update({ autoCategory: e.target.checked })} /><span>카테고리 자동 순회</span></label>
+                  {editing === "4910" && <>{!ranked4910 && <label className="collector-check-row"><input type="checkbox" checked={form.autoCategory} onChange={(e) => update({ autoCategory: e.target.checked })} /><span>카테고리 자동 순회</span></label>}
                     <label className="collector-field"><span>신규 마켓이 없을 때 전환할 반복 횟수</span><input type="number" min={1} max={100} value={form.emptyRounds} onChange={(e) => update({ emptyRounds: Number(e.target.value) })} /></label></>}
                   {editing === "zigzag" && <label className="collector-check-row"><input type="checkbox" checked={form.thumbnails} onChange={(e) => update({ thumbnails: e.target.checked })} /><span>상품 썸네일도 수집하기</span></label>}
                   <div className="collector-sheet-fields"><label className="collector-field"><span>Google 시트 ID</span><input value={form.spreadsheetId} onChange={(e) => update({ spreadsheetId: e.target.value })} placeholder="비워 두면 PC 기본 시트" /></label>
@@ -479,7 +489,7 @@ export default function AdminCollector() {
                   <button className="collector-button primary" disabled={blocked || !compatibleWorkerReady || Boolean(currentJob)} onClick={() => run(editing)}>
                     {busy === editing ? <Loader2 size={16} className="collector-spin" /> : <Play size={15} fill="currentColor" />}{busy === editing ? "요청 중" : currentJob ? "이미 진행 중" : "수집 시작"}<ArrowUpRight size={17} /></button></div>
               </div>
-              {!compatibleWorkerReady && readyWorkers.length > 0 && <div className="collector-inline-help"><AlertCircle size={15} /><span>{rankedAbly
+              {!compatibleWorkerReady && readyWorkers.length > 0 && <div className="collector-inline-help"><AlertCircle size={15} /><span>{ranked4910 ? "4910 인기검색어에는 PC 연결 프로그램 0.5.7 이상이 필요합니다." : rankedAbly
                 ? `인기검색어 순차 수집에는 PC 연결 프로그램 ${ABLY_RANKED_AGENT_VERSION} 이상이 필요합니다.`
                 : `구글시트에 직접 저장하려면 PC 연결 프로그램 ${SHEETS_ONLY_AGENT_VERSION} 이상이 필요합니다.`}</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
               {!readyWorkers.length && <div className="collector-inline-help"><AlertCircle size={15} /><span>{connected.length ? "웹 설정을 사용할 수 있도록 PC 프로그램을 업데이트해 주세요." : "수집 PC가 연결되면 시작할 수 있어요."}</span><button onClick={() => setConnectionOpen(true)}>PC 연결 관리</button></div>}
@@ -492,9 +502,9 @@ export default function AdminCollector() {
             <section className="collector-live-card"><div className="collector-live-heading"><h2>실행 현황</h2><span><i />실시간</span></div>
               {currentJob ? <div className="collector-current-job"><div className="collector-current-title"><span className="collector-platform-mark" style={{ backgroundColor: platform.color }}>{platform.mark}</span><strong>{platform.label}</strong><span className={"collector-badge " + statusClass(currentJob)}>{jobStatus(currentJob)}</span></div>
                 {currentJob.ranked && <div className="collector-ranked-status">
-                  <div className="collector-ranked-heading"><span>현재 인기검색어</span><strong>{currentRank ? currentRank.rank + " / 10위" : "준비 중"}</strong></div>
-                  {currentRank && <><div className="collector-ranked-keyword">{currentRank.keyword}</div><div className="collector-ranked-completion"><span>키워드 완료</span><strong>{currentRank.completed} / 10개</strong></div>
-                    <div className="collector-progress collector-ranked-progress" role="progressbar" aria-label="키워드 완료" aria-valuemin={0} aria-valuemax={10} aria-valuenow={currentRank.completed}><span style={{ width: currentRank.completed * 10 + "%" }} /></div></>}
+                  <div className="collector-ranked-heading"><span>현재 인기검색어</span><strong>{currentRank ? currentRank.rank + " / " + currentRank.total + "위" : "준비 중"}</strong></div>
+                  {currentRank && <><div className="collector-ranked-keyword">{currentRank.keyword}</div><div className="collector-ranked-completion"><span>키워드 완료</span><strong>{currentRank.completed} / {currentRank.total}개</strong></div>
+                    <div className="collector-progress collector-ranked-progress" role="progressbar" aria-label="키워드 완료" aria-valuemin={0} aria-valuemax={currentRank.total} aria-valuenow={currentRank.completed}><span style={{ width: currentRank.completed * 100 / currentRank.total + "%" }} /></div></>}
                 </div>}
                 <p className="collector-current-message">{currentJob.message || "수집 PC에 작업을 전달하고 있습니다."}</p>
                 {!currentJob.ranked && <div className={"collector-progress " + (!currentJob.progress ? "is-indeterminate" : "")} role="progressbar" aria-label="수집 진행 상태" aria-valuemin={0} aria-valuemax={100} aria-valuenow={currentJob.progress || undefined}><span style={currentJob.progress ? { width: Math.min(100, Math.max(0, currentJob.progress)) + "%" } : undefined} /></div>}

@@ -10,6 +10,7 @@ export type CollectorSettings = {
   spreadsheetId: string;
   worksheet: string;
   ablyTop10?: boolean;
+  kr4910Top20?: boolean;
 };
 
 const sheetsOnlyPatch = 5;
@@ -22,6 +23,8 @@ const agentVersionPattern = (patch: number) =>
   `^(0[.](5[.]([${patch}-9]|[1-9][0-9]+)|([6-9]|[1-9][0-9]+)[.][0-9]+)|[1-9][0-9]*[.][0-9]+[.][0-9]+)$`;
 export const SHEETS_ONLY_AGENT_PATTERN = agentVersionPattern(sheetsOnlyPatch);
 export const ABLY_RANKED_AGENT_PATTERN = agentVersionPattern(ablyRankedPatch);
+export const KR4910_PATTERN = agentVersionPattern(7);
+export const supports4910Ranked = (version: unknown) => typeof version === "string" && new RegExp(KR4910_PATTERN).test(version);
 const sheetsOnlyAgentVersion = new RegExp(SHEETS_ONLY_AGENT_PATTERN);
 const rankedAgentVersion = new RegExp(ABLY_RANKED_AGENT_PATTERN);
 
@@ -49,6 +52,10 @@ export function validateCollectorSettings(platform: CollectorPlatform, input: un
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("invalid_settings");
   const value = input as Record<string, unknown>;
   const settings = defaultCollectorSettings(platform);
+  if (platform === "4910" && value.kr4910Top20 !== undefined) {
+    if (typeof value.kr4910Top20 !== "boolean") throw new Error("invalid_settings");
+    settings.kr4910Top20 = value.kr4910Top20;
+  }
   if (platform === "ably") {
     if (value.ablyTop10 !== undefined && typeof value.ablyTop10 !== "boolean") throw new Error("invalid_settings");
     settings.ablyTop10 = value.ablyTop10 === true;
@@ -83,7 +90,7 @@ export function validateCollectorSettings(platform: CollectorPlatform, input: un
     }
     settings[key] = number;
   }
-  if (platform === "4910" && !settings.url && !settings.keyword && !settings.autoCategory) throw new Error("url_required");
+  if (platform === "4910" && !settings.url && !settings.keyword && !settings.autoCategory && !settings.kr4910Top20) throw new Error("url_required");
   if (settings.spreadsheetId && !/^[A-Za-z0-9_-]{20,200}$/.test(settings.spreadsheetId)) throw new Error("invalid_spreadsheet_id");
   return settings;
 }

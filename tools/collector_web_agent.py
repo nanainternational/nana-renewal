@@ -26,7 +26,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-VERSION = "0.5.6"
+VERSION = "0.5.7"
 BASE_URL = os.environ.get("COLLECTOR_API_BASE", "https://nanainter.com").rstrip("/")
 CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".config"))) / "NanaCollector" / "agent.json"
 
@@ -96,6 +96,55 @@ def parse_ably_rankings(text):
     if sorted(found) != list(range(1, 11)) or len(set(found.values())) != 10:
         raise RuntimeError("인기 검색어 1~10위를 검증하지 못했습니다. 임의 키워드로 실행하지 않습니다.")
     return [found[i] for i in range(1, 11)]
+
+def parse_4910_rankings(text):
+    lines = [" ".join(x.split()) for x in text.splitlines() if x.strip()]
+    found = {}
+    active = False
+    for i, line in enumerate(lines):
+        if re.fullmatch(r"(?:실시간\s*)?인기\s*검색어", line):
+            active = True
+            continue
+        if not active:
+            continue
+        if re.search(r"인기\s*브랜드", line):
+            break
+        if re.fullmatch(r"[1-9]|1\d|20", line) and i+1 < len(lines):
+            word = lines[i+1]
+            if not word.isdecimal() and len(word) <= 70 and "인기 브랜드" not in word:
+                found[int(line)] = word
+    if len(found) != 20 or len(set(found.values())) != 20:
+        raise RuntimeError("4910 실시간 인기 검색어 1~20위를 확인하지 못했습니다.")
+    return [found[n] for n in range(1, 21)]
+
+
+def get_4910_top20(headless=True):
+    from selenium import webdriver
+    from selenium.webdriver.support.ui import WebDriverWait
+    options = webdriver.ChromeOptions()
+    if headless:
+        options.add_argument("--headless=new")
+    options.add_argument("--window-size=1440,1200")
+    driver = webdriver.Chrome(options=options)
+    try:
+        driver.set_page_load_timeout(40)
+        driver.get("https://4910.kr/desktop/home")
+        button = WebDriverWait(driver, 20).until(lambda d: d.execute_script("""
+            return [...document.querySelectorAll('button')].find(b =>
+              b.offsetWidth && b.innerText.includes('무료배송') && b.querySelector('svg')) ||
+              document.querySelector('button:has(p[type="glyph14_regular"]):has(svg)')
+        """), "4910 검색 버튼을 찾지 못했습니다.")
+        driver.execute_script("arguments[0].click()", button)
+        for attempt in range(25):
+            try:
+                return parse_4910_rankings(driver.execute_script("return document.body.innerText"))
+            except RuntimeError:
+                if attempt == 24:
+                    raise
+                time.sleep(1)
+    finally:
+        driver.quit()
+
 
 def get_ably_top10(headless=True):
     """Read the public search-helper with a disposable Chrome session, without bypassing restrictions."""
@@ -748,7 +797,7 @@ class PlatformRunner:
         self.connection_status = "연결 확인 중"
         self.tray = None
         self.upload_state = UploadState(self.send_report)
-        self.ably_cycle = None
+        self.kr_cycle = self.ably_cycle = None
         tracked = app if platform is None else SimpleNamespace(
             namespaces={platform: app.namespaces[platform]} if platform in app.namespaces else {},
             collectors=app.collectors)
@@ -783,7 +832,7 @@ class PlatformRunner:
             self.active = None
         self.stop_requested = False
         self.seen_alive = False
-        self.ably_cycle = None
+        self.kr_cycle = self.ably_cycle = None
         self.last_message = ""
         self.last_reported_at = 0.0
 
@@ -814,6 +863,11 @@ class PlatformRunner:
         self.upload_state.reset()
         try:
             settings = job.get("settings") or {}
+            if platform == "4910" and settings.get("kr4910Top20"):
+                self.send_report("running", "4910 실시간 인기검색어 확인 중")
+                self.kr_cycle = dict(keywords=get_4910_top20(settings["headless"]), index=0, added=0, skipped=0)
+                self.start_4910_keyword()
+                return
             if platform == "ably" and settings.get("ablyTop10"):
                 keywords = get_ably_top10(headless=settings.get("headless", True))
                 self.ably_cycle = {"keywords": keywords, "index": 0, "added": 0, "skipped": 0}
@@ -828,6 +882,50 @@ class PlatformRunner:
         except Exception as exc:
             self.finish("failed", "시작 오류: " + str(exc))
             return
+
+    def start_4910_keyword(self):
+        cycle = self.kr_cycle
+        index = cycle["index"]
+        keyword = cycle["keywords"][index]
+        settings = dict(self.snapshot()["settings"], url="", keyword=keyword, autoCategory=False)
+        self.upload_state.reset()
+        self.started_at = time.monotonic()
+        self.last_message = ""
+        self.last_reported_at = 0
+        apply_settings(self.app, "4910", settings)
+        self.send_report("running", f"4910 {index + 1}/20위 [{keyword}] · URL 수집 시작", index * 5)
+        collector = self.app.collectors["4910"]
+        previous = collector.worker
+        collector.start()
+        self.seen_alive = collector.worker is not previous
+
+    def advance_4910_keyword(self, message):
+        cycle = self.kr_cycle
+        rank = cycle["index"] + 1
+        prefix = f"4910 {rank}/20위"
+        collector = self.app.collectors["4910"]
+        state = self.upload_state
+        if state.error:
+            return self.finish("failed", prefix + " " + state.error)
+        if self.stop_requested:
+            return self.finish("cancelled", prefix + " 중지")
+        if not message.startswith("완료") or collector.queue.unfinished_tasks:
+            return self.finish("failed", prefix + " 수집 미완료 · " + message)
+        if collector.parsed_rows and not state.uploads:
+            return self.finish("failed", prefix + " 구글시트 저장 미확인")
+        if collector.failed_market_snos and not collector.parsed_rows:
+            return self.finish("failed", prefix + " 상세 파싱 실패")
+        cycle["added"] += state.added
+        cycle["skipped"] += state.skipped
+        detail = "파싱 및 Google 시트 저장 완료" if state.uploads else "수집 결과 0건"
+        self.send_report("running", f"{prefix} {detail} · 신규 {state.added}건 / 파싱 실패 {len(collector.failed_market_snos)}건", rank * 5)
+        if rank == 20:
+            return self.finish("completed", f"4910 1~20위 완료 · 신규 {cycle['added']}건 / 중복 제외 {cycle['skipped']}건")
+        cycle["index"] += 1
+        try:
+            self.start_4910_keyword()
+        except Exception as exc:
+            self.finish("failed", f"4910 {rank + 1}/20위 시작 실패: {exc}")
 
     def start_ably_keyword(self):
         cycle = self.ably_cycle
@@ -928,7 +1026,9 @@ class PlatformRunner:
                 self.last_message = message
                 self.last_reported_at = time.monotonic()
                 self.send_report("running", message)
-            if self.seen_alive and not alive and self.ably_cycle:
+            if self.seen_alive and not alive and self.kr_cycle:
+                self.advance_4910_keyword(engine_message)
+            elif self.seen_alive and not alive and self.ably_cycle:
                 self.advance_ably_keyword(engine_message)
             elif self.seen_alive and not alive:
                 if self.upload_state.error:

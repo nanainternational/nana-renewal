@@ -3,7 +3,7 @@ import crypto from "crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getPgPool } from "./credits";
-import { ABLY_RANKED_AGENT_PATTERN, SHEETS_ONLY_AGENT_PATTERN, supportsAblyRankedCollection,
+import { KR4910_PATTERN, supports4910Ranked, ABLY_RANKED_AGENT_PATTERN, SHEETS_ONLY_AGENT_PATTERN, supportsAblyRankedCollection,
   supportsSheetsOnlyCollection, validateCollectorSettings } from "../shared/collector-settings";
 
 type AdminLookup = (req: Request) => Promise<{ admin: any | null; reason?: string; email?: string }>;
@@ -11,8 +11,8 @@ type Platform = "ably" | "4910" | "zigzag" | "domeggook";
 const PLATFORMS = new Set<Platform>(["ably", "4910", "zigzag", "domeggook"]);
 // Keep live counters in collector_jobs.message; only milestones/errors belong in the event log.
 // These regexes use syntax shared by JavaScript and PostgreSQL's regex engine.
-const RANKED_START_PATTERN = String.raw`^에이블리 (10|[1-9])/10위 \[.+\] · (URL 수집 시작|저장된 URL)`;
-const COLLECTOR_EVENT_PATTERN = "^에이블리 (10|[1-9])/10위 |목록 Chrome 종료 ·|URL 수집 완료|상세 파싱 시작|Google 시트 업로드 완료|Google 시트 저장 완료|구글시트 저장 완료|수집 시작|시작 명령 실행|수집 결과 0건|수집 완료|작업 종료|1~10위 완료|중지|실패|오류|정체|차단|접근 제한|인증 대기|인증 필요|메모리|재시도|재개|경고|중단|취소|미완료";
+const RANKED_START_PATTERN = String.raw`^(에이블리 (10|[1-9])/10위|4910 (20|1[0-9]|[1-9])/20위) \[.+\] · (URL 수집 시작|저장된 URL)`;
+const COLLECTOR_EVENT_PATTERN = "^4910 1~20위 완료|^에이블리 (10|[1-9])/10위 |목록 Chrome 종료 ·|URL 수집 완료|상세 파싱 시작|Google 시트 업로드 완료|Google 시트 저장 완료|구글시트 저장 완료|수집 시작|시작 명령 실행|수집 결과 0건|수집 완료|작업 종료|1~10위 완료|중지|실패|오류|정체|차단|접근 제한|인증 대기|인증 필요|메모리|재시도|재개|경고|중단|취소|미완료";
 const isCollectorEvent = (message: string) => new RegExp(COLLECTOR_EVENT_PATTERN, "i").test(message);
 function safeAblyVersion(value: unknown): boolean {
   const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(value || ""));
@@ -229,6 +229,8 @@ export const claimCollectorJobSql = `
         WHERE (j.settings IS NULL OR w.web_settings) AND (w.poll_platforms IS NULL OR j.platform=ANY(w.poll_platforms))
           AND (j.platform <> 'ably' OR COALESCE(j.settings->>'ablyTop10','false') <> 'true'
             OR w.version ~ '${ABLY_RANKED_AGENT_PATTERN}')
+          AND (j.platform <> '4910' OR COALESCE(j.settings->>'kr4910Top20','false') <> 'true'
+            OR w.version ~ '${KR4910_PATTERN}')
         ORDER BY w.free_gb DESC NULLS LAST, w.active_count, w.worker_id LIMIT 1)
     ORDER BY j.created_at, j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1
   ) UPDATE public.collector_jobs j SET status='running',worker_id=$1,
@@ -321,8 +323,8 @@ export function registerCollectorRoutes(app: Express, getCurrentAdmin: AdminLook
     const [jobs, workers] = await Promise.all([
       pool.query(
         "SELECT j.id,j.platform,j.status,j.created_by,j.worker_id,j.progress,j.message,j.created_at,j.started_at,j.updated_at,j.finished_at," +
-        "(j.platform='ably' AND COALESCE(j.settings->>'ablyTop10','false')='true') AS ranked," +
-        "CASE WHEN j.platform='ably' AND j.status IN ('queued','running','cancel_requested') AND j.settings->>'ablyTop10'='true' THEN " +
+        "(j.platform='ably' AND COALESCE(j.settings->>'ablyTop10','false')='true') OR (j.platform='4910' AND COALESCE(j.settings->>'kr4910Top20','false')='true') AS ranked," +
+        "CASE WHEN j.status IN ('queued','running','cancel_requested') AND ((j.platform='ably' AND j.settings->>'ablyTop10'='true') OR (j.platform='4910' AND j.settings->>'kr4910Top20'='true')) THEN " +
         "(SELECT e.message FROM public.collector_job_events e WHERE e.job_id=j.id AND e.message ~ $1 ORDER BY e.id DESC LIMIT 1) END AS ranked_start " +
         "FROM (SELECT * FROM public.collector_jobs ORDER BY created_at DESC LIMIT 60) j ORDER BY j.created_at DESC",
         [RANKED_START_PATTERN]
@@ -437,6 +439,10 @@ export function registerCollectorRoutes(app: Express, getCurrentAdmin: AdminLook
     }
     if (!compatible.rows.some((w: any) => supportsSheetsOnlyCollection(w.version))) {
       return res.status(409).json({ ok: false, error: "sheets_only_agent_update_required" });
+    }
+    if (platform === "4910" && settings.kr4910Top20 &&
+        !compatible.rows.some((w: any) => supports4910Ranked(w.version))) {
+      return res.status(409).json({ ok: false, error: "kr4910_agent_update_required" });
     }
     if (platform === "ably" && settings.ablyTop10 &&
         !compatible.rows.some((w: any) => supportsAblyRankedCollection(w.version))) {
