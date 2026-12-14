@@ -26,7 +26,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-VERSION = "0.5.7"
+VERSION = "0.5.8"
 BASE_URL = os.environ.get("COLLECTOR_API_BASE", "https://nanainter.com").rstrip("/")
 CONFIG_PATH = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".config"))) / "NanaCollector" / "agent.json"
 
@@ -118,9 +118,73 @@ def parse_4910_rankings(text):
     return [found[n] for n in range(1, 21)]
 
 
+KR4910_POPUP = r"""
+const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+for (const img of document.querySelectorAll('img[alt*="팝업"],img[src*="/banner/images/banner_image"]')) {
+  if (!visible(img)) continue;
+  let box = img.parentElement;
+  for (let i=0; box && box!==document.body && i<9; i++,box=box.parentElement) {
+    const label = (box.innerText||'').replace(/\s/g,'');
+    if (label.length>200 || box.querySelector('a[href*="/goods/"]') && label.length>100) break;
+    if (!/오늘.*(그만|보지|닫기)|다시보지/.test(label) && !box.matches('[role=dialog],[aria-modal=true]')) continue;
+    const close = [...box.querySelectorAll('button,[role=button],[aria-label],span,p,div,a')]
+      .reverse().find(el => visible(el) && /^(닫기|팝업 닫기|×|✕|X)$/.test(
+        (el.getAttribute('aria-label')||el.innerText||'').trim()));
+    if (close) { close.click(); return true; }
+  }
+}
+return false;
+"""
+
+
+def close_4910_popup(driver, wait=0, stopped=lambda: False):
+    deadline = time.monotonic() + wait
+    count = 0
+    while not stopped():
+        if driver.execute_script(KR4910_POPUP):
+            count += 1
+            time.sleep(0.35)
+            if count >= 3:
+                if driver.execute_script("return !![...document.querySelectorAll('img[alt*=팝업]')].find(e=>e.offsetWidth && e.offsetHeight)"):
+                    raise RuntimeError("4910 광고 팝업 닫기 실패")
+                break
+        elif count or time.monotonic() >= deadline:
+            break
+        else:
+            time.sleep(0.2)
+    return bool(count)
+
+
+def patch_4910_popup(module):
+    import inspect
+    source = module.KR4910_SOURCE
+    if "def _run_one_rotation_url(" not in source:
+        return
+    source += "\nKR4910_POPUP = " + repr(KR4910_POPUP) + "\n" + inspect.getsource(close_4910_popup) + "\n"
+    start = source.index("    def _try_close_main_popup(")
+    end = source.index("    def _search_from_home(", start)
+    source = source[:start] + """    def _try_close_main_popup(self, timeout=3, repeat=3, quiet=False):
+        return close_4910_popup(self.list_driver, 3 if timeout >= 1 else 0, self.stop_evt.is_set)
+
+""" + source[end:]
+    source = source.replace("""            if round_no in (1, 2, 4) or round_no % 12 == 0:
+                self._try_close_main_popup(timeout=0.15, repeat=1, quiet=True)""",
+        "            popup_closed = self._try_close_main_popup(timeout=0, quiet=True)")
+    source = source.replace("                scroll_info = self._pump_once()",
+        """                scroll_info = self._pump_once()
+                if self._try_close_main_popup(timeout=0, quiet=True):
+                    popup_closed = True
+                    if not self.stop_evt.is_set():
+                        scroll_info = self._pump_once()""", 1)
+    source = source.replace("if new_market_this_round > 0 or discovering:",
+                            "if popup_closed or new_market_this_round > 0 or discovering:", 1)
+    compile(source, "<4910-popup>", "exec")
+    module.KR4910_SOURCE = source
+
+
 def get_4910_top20(headless=True):
     from selenium import webdriver
-    from selenium.webdriver.support.ui import WebDriverWait
+    from selenium.common.exceptions import ElementClickInterceptedException, StaleElementReferenceException
     options = webdriver.ChromeOptions()
     if headless:
         options.add_argument("--headless=new")
@@ -129,19 +193,32 @@ def get_4910_top20(headless=True):
     try:
         driver.set_page_load_timeout(40)
         driver.get("https://4910.kr/desktop/home")
-        button = WebDriverWait(driver, 20).until(lambda d: d.execute_script("""
-            return [...document.querySelectorAll('button')].find(b =>
-              b.offsetWidth && b.innerText.includes('무료배송') && b.querySelector('svg')) ||
-              document.querySelector('button:has(p[type="glyph14_regular"]):has(svg)')
-        """), "4910 검색 버튼을 찾지 못했습니다.")
-        driver.execute_script("arguments[0].click()", button)
-        for attempt in range(25):
-            try:
-                return parse_4910_rankings(driver.execute_script("return document.body.innerText"))
-            except RuntimeError:
-                if attempt == 24:
-                    raise
-                time.sleep(1)
+        close_4910_popup(driver, 3)
+        retry_at = 0
+        opened = False
+        for attempt in range(60):
+            if close_4910_popup(driver):
+                retry_at = 0
+            content = driver.execute_script("return document.body.innerText") or ""
+            if re.search(r"인기\s*검색어", content):
+                try:
+                    return parse_4910_rankings(content)
+                except RuntimeError:
+                    opened = True
+            elif time.monotonic() >= retry_at:
+                button = driver.execute_script("""
+                    return [...document.querySelectorAll('button')].find(b =>
+                      b.offsetWidth && b.innerText.includes('무료배송') && b.querySelector('svg')) ||
+                      document.querySelector('button:has(p[type="glyph14_regular"]):has(svg)')
+                """)
+                if button:
+                    try:
+                        button.click()
+                        retry_at = time.monotonic() + 5
+                    except (ElementClickInterceptedException, StaleElementReferenceException):
+                        pass
+            time.sleep(0.5)
+        raise RuntimeError("4910 인기검색어 20개 검증 실패" if opened else "4910 검색창 열기 실패 · 팝업 또는 검색 버튼 확인")
     finally:
         driver.quit()
 
@@ -548,6 +625,7 @@ def load_app():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     patch_legacy_sheet_exports(module)
+    patch_4910_popup(module)
     patch_ably_ranked_engine(module)
     return module.UnifiedCollectorApp()
 
